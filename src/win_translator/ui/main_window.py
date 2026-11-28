@@ -1,0 +1,972 @@
+"""Main window for WinTranslator."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressDialog,
+    QPushButton,
+    QSplitter,
+    QSystemTrayIcon,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from win_translator import __version__
+from win_translator.languages import (
+    SOURCE_LANGUAGES,
+    TARGET_LANGUAGES,
+    get_language_name,
+)
+from win_translator.settings import AppSettings, SettingsStore, StartupManager
+from win_translator.storage import HistoryEntry, HistoryStore
+from win_translator.translator import TranslationResult, TranslationService
+from win_translator.ui.icon import create_app_icon
+from win_translator.ui.settings_dialog import SettingsDialog
+from win_translator.ui.styles import DARK_THEME, LIGHT_THEME
+from win_translator.updater import (
+    UpdateInfo,
+    check_for_updates,
+    download_update,
+    launch_installer,
+    resolve_update_url,
+)
+
+AUTO_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000
+
+
+class _WorkerSignals(QObject):
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+
+
+class _UpdateSignals(QObject):
+    checked = Signal(bool, object)
+    check_failed = Signal(bool, str)
+    download_progress = Signal(int, int)
+    downloaded = Signal(bool, object)
+    download_failed = Signal(bool, str)
+
+
+class _UpdateCheckWorker(QRunnable):
+    """Checks for a newer release in a background thread."""
+
+    def __init__(self, feed_url: str, manual: bool) -> None:
+        super().__init__()
+        self.feed_url = feed_url
+        self.manual = manual
+        self.signals = _UpdateSignals()
+
+    def run(self) -> None:
+        try:
+            info = check_for_updates(self.feed_url, current_version=__version__)
+            self.signals.checked.emit(self.manual, info)
+        except Exception as exc:
+            self.signals.check_failed.emit(self.manual, str(exc))
+
+
+class _UpdateDownloadWorker(QRunnable):
+    """Downloads the update installer in a background thread."""
+
+    def __init__(self, info: UpdateInfo, manual: bool = True) -> None:
+        super().__init__()
+        self.info = info
+        self.manual = manual
+        self.signals = _UpdateSignals()
+
+    def run(self) -> None:
+        try:
+            path = download_update(
+                download_url=self.info.download_url,
+                asset_name=self.info.asset_name,
+                progress_callback=lambda done, total: self.signals.download_progress.emit(
+                    done, total
+                ),
+            )
+            self.signals.downloaded.emit(self.manual, path)
+        except Exception as exc:
+            self.signals.download_failed.emit(self.manual, str(exc))
+
+
+class _TranslationWorker(QRunnable):
+    """Runs translation in a background thread pool."""
+
+    def __init__(
+        self,
+        request_id: int,
+        service: TranslationService,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> None:
+        super().__init__()
+        self.request_id = request_id
+        self.service = service
+        self.text = text
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.signals = _WorkerSignals()
+
+    def run(self) -> None:
+        try:
+            result = self.service.translate(
+                text=self.text,
+                source_lang=self.source_lang,
+                target_lang=self.target_lang,
+            )
+            self.signals.finished.emit(self.request_id, result)
+        except Exception as exc:
+            self.signals.failed.emit(self.request_id, str(exc))
+
+
+class _HistoryItemWidget(QWidget):
+    """Compact card widget for a single history or favorite item."""
+
+    def __init__(
+        self,
+        entry: HistoryEntry,
+        on_toggle_fav,
+        on_delete,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.entry = entry
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setSpacing(6)
+
+        lang_pair = QLabel(
+            f"{get_language_name(entry.source_lang)} → {get_language_name(entry.target_lang)}"
+        )
+        lang_pair.setObjectName("MutedLabel")
+        header.addWidget(lang_pair)
+        header.addStretch(1)
+
+        fav_btn = QPushButton("★" if entry.is_favorite else "☆")
+        fav_btn.setObjectName("IconButton")
+        fav_btn.setToolTip("Добавить в избранное / убрать из избранного")
+        fav_btn.clicked.connect(lambda: on_toggle_fav(entry.id))
+        header.addWidget(fav_btn)
+
+        del_btn = QPushButton("✕")
+        del_btn.setObjectName("IconButton")
+        del_btn.setToolTip("Удалить запись")
+        del_btn.clicked.connect(lambda: on_delete(entry.id))
+        header.addWidget(del_btn)
+
+        root.addLayout(header)
+
+        source_preview = entry.source_text.replace("\n", " ")
+        if len(source_preview) > 70:
+            source_preview = source_preview[:67] + "..."
+        source_lbl = QLabel(source_preview)
+        source_lbl.setWordWrap(True)
+        root.addWidget(source_lbl)
+
+        target_preview = entry.translated_text.replace("\n", " ")
+        if len(target_preview) > 70:
+            target_preview = target_preview[:67] + "..."
+        target_lbl = QLabel(target_preview)
+        target_lbl.setObjectName("MutedLabel")
+        target_lbl.setWordWrap(True)
+        root.addWidget(target_lbl)
+
+
+class MainWindow(QMainWindow):
+    """Main desktop window for WinTranslator."""
+
+    def __init__(
+        self,
+        translator: TranslationService | None = None,
+        store: HistoryStore | None = None,
+        settings_store: SettingsStore | None = None,
+        startup_manager: StartupManager | None = None,
+    ) -> None:
+        super().__init__()
+        self.translator = translator or TranslationService()
+        self.store = store or HistoryStore()
+        self.settings_store = settings_store or SettingsStore()
+        self.startup_manager = startup_manager or StartupManager()
+        self._settings: AppSettings = self.settings_store.load()
+        self.thread_pool = QThreadPool.globalInstance()
+
+        self._dark_mode = True
+        self._request_id = 0
+        self._current_entry: HistoryEntry | None = None
+        self._suppress_auto_translate = False
+        self._force_quit = False
+        self._tray_notified = False
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._update_in_progress = False
+        self._progress_dialog: QProgressDialog | None = None
+
+        self._debounce_timer = QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.setInterval(650)
+        self._debounce_timer.timeout.connect(self.translate_now)
+
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(AUTO_UPDATE_INTERVAL_MS)
+        self._update_timer.timeout.connect(lambda: self.check_updates(manual=False))
+
+        app_icon = create_app_icon()
+        self.setWindowIcon(app_icon)
+        self.setWindowTitle("WinTranslator")
+        self.resize(1080, 680)
+        self.setMinimumSize(820, 540)
+
+        self._build_ui()
+        self._setup_tray(app_icon)
+        self._apply_theme()
+        self._refresh_lists()
+
+        self._configure_auto_update_timer(trigger_startup_check=True)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("RootWidget")
+        self.setCentralWidget(root)
+
+        main_layout = QVBoxLayout(root)
+        main_layout.setContentsMargins(14, 14, 14, 14)
+        main_layout.setSpacing(10)
+
+        # Top bar
+        top_bar = QFrame()
+        top_bar.setObjectName("TopBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(14, 10, 14, 10)
+        top_layout.setSpacing(10)
+
+        title = QLabel("WinTranslator")
+        title.setObjectName("AppTitle")
+        top_layout.addWidget(title)
+
+        subtitle = QLabel("Быстрый переводчик для Windows")
+        subtitle.setObjectName("MutedLabel")
+        top_layout.addWidget(subtitle)
+        top_layout.addStretch(1)
+
+        self.menu_btn = QPushButton("☰ Меню")
+        self.menu_btn.setObjectName("MenuButton")
+
+        self.main_menu = QMenu(self)
+        self.history_action = self.main_menu.addAction("🕘 История")
+        self.history_action.setCheckable(True)
+        self.history_action.triggered.connect(
+            lambda checked: self._toggle_side_panel_tab(0, checked)
+        )
+
+        self.favorites_action = self.main_menu.addAction("★ Избранное")
+        self.favorites_action.setCheckable(True)
+        self.favorites_action.triggered.connect(
+            lambda checked: self._toggle_side_panel_tab(1, checked)
+        )
+
+        self.main_menu.addSeparator()
+
+        self.auto_translate_action = self.main_menu.addAction("Автоперевод")
+        self.auto_translate_action.setCheckable(True)
+        self.auto_translate_action.setChecked(True)
+
+        self.theme_action = self.main_menu.addAction("☀ Светлая тема")
+        self.theme_action.triggered.connect(self._toggle_theme)
+
+        self.main_menu.addSeparator()
+
+        self.settings_action = self.main_menu.addAction("⚙ Настройки...")
+        self.settings_action.triggered.connect(self._open_settings)
+
+        self.update_action = self.main_menu.addAction("↻ Проверить обновления...")
+        self.update_action.triggered.connect(lambda: self.check_updates(manual=True))
+
+        self.menu_btn.setMenu(self.main_menu)
+        top_layout.addWidget(self.menu_btn)
+
+        main_layout.addWidget(top_bar)
+
+        # Body splitter: translation workspace + history/favorites panel
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(8)
+        main_layout.addWidget(splitter, 1)
+
+        # Left workspace
+        workspace = QWidget()
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(10)
+
+        # Language bar
+        lang_bar = QFrame()
+        lang_bar.setObjectName("LangBar")
+        lang_layout = QHBoxLayout(lang_bar)
+        lang_layout.setContentsMargins(12, 8, 12, 8)
+        lang_layout.setSpacing(10)
+
+        self.source_combo = QComboBox()
+        for lang in SOURCE_LANGUAGES:
+            self.source_combo.addItem(lang.name, lang.code)
+        self.source_combo.setCurrentIndex(0)  # auto
+        self.source_combo.currentIndexChanged.connect(self._on_language_changed)
+        lang_layout.addWidget(self.source_combo, 1)
+
+        self.swap_btn = QPushButton("⇄")
+        self.swap_btn.setObjectName("IconButton")
+        self.swap_btn.setToolTip("Поменять языки местами")
+        self.swap_btn.setEnabled(False)
+        self.swap_btn.clicked.connect(self._swap_languages)
+        lang_layout.addWidget(self.swap_btn)
+
+        self.target_combo = QComboBox()
+        for lang in TARGET_LANGUAGES:
+            self.target_combo.addItem(lang.name, lang.code)
+        # Default target: Russian
+        ru_index = self.target_combo.findData("ru")
+        if ru_index >= 0:
+            self.target_combo.setCurrentIndex(ru_index)
+        self.target_combo.currentIndexChanged.connect(self._on_language_changed)
+        lang_layout.addWidget(self.target_combo, 1)
+
+        self.translate_btn = QPushButton("Перевести (Ctrl+Enter)")
+        self.translate_btn.setObjectName("PrimaryButton")
+        self.translate_btn.clicked.connect(self.translate_now)
+        lang_layout.addWidget(self.translate_btn)
+
+        workspace_layout.addWidget(lang_bar)
+
+        # Dual text panes
+        panes_layout = QHBoxLayout()
+        panes_layout.setSpacing(10)
+
+        # Source pane
+        source_card = QFrame()
+        source_card.setObjectName("PaneCard")
+        source_card_layout = QVBoxLayout(source_card)
+        source_card_layout.setContentsMargins(12, 10, 12, 10)
+        source_card_layout.setSpacing(8)
+
+        source_header = QHBoxLayout()
+        source_header.addWidget(QLabel("Исходный текст"))
+        source_header.addStretch(1)
+        paste_btn = QPushButton("Вставить")
+        paste_btn.clicked.connect(self._paste_source)
+        source_header.addWidget(paste_btn)
+        clear_btn = QPushButton("Очистить")
+        clear_btn.clicked.connect(self._clear_text)
+        source_header.addWidget(clear_btn)
+        source_card_layout.addLayout(source_header)
+
+        self.source_edit = QPlainTextEdit()
+        self.source_edit.setPlaceholderText("Введите или вставьте текст для перевода...")
+        self.source_edit.textChanged.connect(self._on_source_text_changed)
+        source_card_layout.addWidget(self.source_edit, 1)
+
+        self.char_count_lbl = QLabel("0 символов")
+        self.char_count_lbl.setObjectName("MutedLabel")
+        source_card_layout.addWidget(self.char_count_lbl)
+
+        panes_layout.addWidget(source_card, 1)
+
+        # Target pane
+        target_card = QFrame()
+        target_card.setObjectName("PaneCard")
+        target_card_layout = QVBoxLayout(target_card)
+        target_card_layout.setContentsMargins(12, 10, 12, 10)
+        target_card_layout.setSpacing(8)
+
+        target_header = QHBoxLayout()
+        target_header.addWidget(QLabel("Перевод"))
+        target_header.addStretch(1)
+
+        self.fav_btn = QPushButton("☆ В избранное")
+        self.fav_btn.setEnabled(False)
+        self.fav_btn.clicked.connect(self._toggle_current_favorite)
+        target_header.addWidget(self.fav_btn)
+
+        copy_btn = QPushButton("Копировать")
+        copy_btn.clicked.connect(self._copy_translation)
+        target_header.addWidget(copy_btn)
+        target_card_layout.addLayout(target_header)
+
+        self.target_edit = QPlainTextEdit()
+        self.target_edit.setReadOnly(True)
+        self.target_edit.setPlaceholderText("Здесь появится перевод...")
+        target_card_layout.addWidget(self.target_edit, 1)
+
+        self.engine_lbl = QLabel("Готово к переводу")
+        self.engine_lbl.setObjectName("MutedLabel")
+        target_card_layout.addWidget(self.engine_lbl)
+
+        panes_layout.addWidget(target_card, 1)
+        workspace_layout.addLayout(panes_layout, 1)
+
+        splitter.addWidget(workspace)
+
+        # Right side panel (History & Favorites) - hidden by default, opened via menu
+        self.side_panel = QFrame()
+        self.side_panel.setObjectName("SidePanel")
+        self.side_panel.setMinimumWidth(280)
+        self.side_panel.setVisible(False)
+        side_layout = QVBoxLayout(self.side_panel)
+        side_layout.setContentsMargins(10, 10, 10, 10)
+        side_layout.setSpacing(8)
+
+        side_header = QHBoxLayout()
+        side_header_lbl = QLabel("История и избранное")
+        side_header_lbl.setObjectName("MutedLabel")
+        side_header.addWidget(side_header_lbl)
+        side_header.addStretch(1)
+        self.side_close_btn = QPushButton("✕")
+        self.side_close_btn.setObjectName("IconButton")
+        self.side_close_btn.setToolTip("Скрыть панель")
+        self.side_close_btn.clicked.connect(self._close_side_panel)
+        side_header.addWidget(self.side_close_btn)
+        side_layout.addLayout(side_header)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Поиск по истории и избранному...")
+        self.search_edit.textChanged.connect(self._refresh_lists)
+        side_layout.addWidget(self.search_edit)
+
+        self.tabs = QTabWidget()
+        self.history_list = QListWidget()
+        self.history_list.itemClicked.connect(self._on_list_item_clicked)
+        self.favorites_list = QListWidget()
+        self.favorites_list.itemClicked.connect(self._on_list_item_clicked)
+
+        self.tabs.addTab(self.history_list, "История")
+        self.tabs.addTab(self.favorites_list, "Избранное")
+        self.tabs.currentChanged.connect(self._sync_menu_panel_state)
+        side_layout.addWidget(self.tabs, 1)
+
+        clear_hist_btn = QPushButton("Очистить историю")
+        clear_hist_btn.clicked.connect(self._clear_history)
+        side_layout.addWidget(clear_hist_btn)
+
+        splitter.addWidget(self.side_panel)
+        splitter.setSizes([720, 320])
+
+        # Bottom status bar
+        self.status_lbl = QLabel("Готово")
+        self.status_lbl.setObjectName("StatusLabel")
+        main_layout.addWidget(self.status_lbl)
+
+        # Shortcuts
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.translate_now)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.translate_now)
+
+    def _apply_theme(self) -> None:
+        if self._dark_mode:
+            self.setStyleSheet(DARK_THEME)
+            self.theme_action.setText("☀ Светлая тема")
+        else:
+            self.setStyleSheet(LIGHT_THEME)
+            self.theme_action.setText("🌙 Тёмная тема")
+
+    def _toggle_theme(self) -> None:
+        self._dark_mode = not self._dark_mode
+        self._apply_theme()
+
+    def _toggle_side_panel_tab(self, tab_index: int, checked: bool) -> None:
+        if checked:
+            self.tabs.setCurrentIndex(tab_index)
+            self.side_panel.setVisible(True)
+        elif self.side_panel.isVisible() and self.tabs.currentIndex() == tab_index:
+            self.side_panel.setVisible(False)
+        else:
+            self.tabs.setCurrentIndex(tab_index)
+            self.side_panel.setVisible(True)
+        self._sync_menu_panel_state()
+
+    def _close_side_panel(self) -> None:
+        self.side_panel.setVisible(False)
+        self._sync_menu_panel_state()
+
+    def _sync_menu_panel_state(self) -> None:
+        visible = self.side_panel.isVisible()
+        current_tab = self.tabs.currentIndex()
+        self.history_action.setChecked(visible and current_tab == 0)
+        self.favorites_action.setChecked(visible and current_tab == 1)
+
+    def _on_language_changed(self) -> None:
+        source_code = self.source_combo.currentData()
+        self.swap_btn.setEnabled(source_code != "auto")
+        if self.auto_translate_action.isChecked() and self.source_edit.toPlainText().strip():
+            self._debounce_timer.start()
+
+    def _swap_languages(self) -> None:
+        source_code = self.source_combo.currentData()
+        target_code = self.target_combo.currentData()
+        if source_code == "auto":
+            return
+
+        new_src_idx = self.source_combo.findData(target_code)
+        new_tgt_idx = self.target_combo.findData(source_code)
+        if new_src_idx >= 0 and new_tgt_idx >= 0:
+            self.source_combo.setCurrentIndex(new_src_idx)
+            self.target_combo.setCurrentIndex(new_tgt_idx)
+
+            current_translation = self.target_edit.toPlainText().strip()
+            if current_translation:
+                self._suppress_auto_translate = True
+                self.source_edit.setPlainText(current_translation)
+                self._suppress_auto_translate = False
+                self.translate_now()
+
+    def _on_source_text_changed(self) -> None:
+        text = self.source_edit.toPlainText()
+        self.char_count_lbl.setText(f"{len(text)} символов")
+        if self._suppress_auto_translate:
+            return
+        if not text.strip():
+            self._debounce_timer.stop()
+            self.target_edit.clear()
+            self._current_entry = None
+            self._update_favorite_button()
+            self.engine_lbl.setText("Готово к переводу")
+            return
+        if self.auto_translate_action.isChecked():
+            self._debounce_timer.start()
+
+    def translate_now(self) -> None:
+        text = self.source_edit.toPlainText().strip()
+        if not text:
+            return
+
+        source_lang = str(self.source_combo.currentData())
+        target_lang = str(self.target_combo.currentData())
+
+        self._request_id += 1
+        req_id = self._request_id
+        self.status_lbl.setText("Выполняется перевод...")
+        self.engine_lbl.setText("Перевод...")
+
+        worker = _TranslationWorker(
+            request_id=req_id,
+            service=self.translator,
+            text=text,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+        worker.signals.finished.connect(self._on_translation_finished)
+        worker.signals.failed.connect(self._on_translation_failed)
+        self.thread_pool.start(worker)
+
+    def _on_translation_finished(self, request_id: int, result: TranslationResult) -> None:
+        if request_id != self._request_id:
+            return
+
+        self.target_edit.setPlainText(result.translated_text)
+        self.engine_lbl.setText(f"Движок: {result.engine}")
+        self.status_lbl.setText("Перевод выполнен")
+
+        source_text = self.source_edit.toPlainText().strip()
+        if source_text and result.translated_text and result.engine != "none":
+            self._current_entry = self.store.add_entry(
+                source_text=source_text,
+                translated_text=result.translated_text,
+                source_lang=result.source_lang,
+                target_lang=result.target_lang,
+                engine=result.engine,
+            )
+            self._refresh_lists()
+        else:
+            self._current_entry = None
+        self._update_favorite_button()
+
+    def _on_translation_failed(self, request_id: int, error_message: str) -> None:
+        if request_id != self._request_id:
+            return
+        self.engine_lbl.setText("Ошибка перевода")
+        self.status_lbl.setText(error_message)
+
+    def _paste_source(self) -> None:
+        clipboard = QApplication.clipboard()
+        text = clipboard.text()
+        if text:
+            self.source_edit.setPlainText(text)
+
+    def _clear_text(self) -> None:
+        self._debounce_timer.stop()
+        self.source_edit.clear()
+        self.target_edit.clear()
+        self._current_entry = None
+        self._update_favorite_button()
+        self.engine_lbl.setText("Готово к переводу")
+        self.status_lbl.setText("Очищено")
+
+    def _copy_translation(self) -> None:
+        text = self.target_edit.toPlainText()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        self.status_lbl.setText("Перевод скопирован в буфер обмена")
+
+    def _update_favorite_button(self) -> None:
+        if self._current_entry is None:
+            self.fav_btn.setEnabled(False)
+            self.fav_btn.setText("☆ В избранное")
+            self.fav_btn.setObjectName("")
+        else:
+            self.fav_btn.setEnabled(True)
+            if self._current_entry.is_favorite:
+                self.fav_btn.setText("★ В избранном")
+                self.fav_btn.setObjectName("FavActiveButton")
+            else:
+                self.fav_btn.setText("☆ В избранное")
+                self.fav_btn.setObjectName("")
+        # Re-polish to apply objectName style change
+        self.fav_btn.style().unpolish(self.fav_btn)
+        self.fav_btn.style().polish(self.fav_btn)
+
+    def _toggle_current_favorite(self) -> None:
+        if self._current_entry is None:
+            return
+        self._toggle_entry_favorite(self._current_entry.id)
+
+    def _toggle_entry_favorite(self, entry_id: int) -> None:
+        new_state = self.store.toggle_favorite(entry_id)
+        if self._current_entry and self._current_entry.id == entry_id:
+            self._current_entry = HistoryEntry(
+                id=self._current_entry.id,
+                source_text=self._current_entry.source_text,
+                translated_text=self._current_entry.translated_text,
+                source_lang=self._current_entry.source_lang,
+                target_lang=self._current_entry.target_lang,
+                engine=self._current_entry.engine,
+                is_favorite=new_state,
+                created_at=self._current_entry.created_at,
+            )
+            self._update_favorite_button()
+        self._refresh_lists()
+
+    def _delete_entry(self, entry_id: int) -> None:
+        self.store.delete_entry(entry_id)
+        if self._current_entry and self._current_entry.id == entry_id:
+            self._current_entry = None
+            self._update_favorite_button()
+        self._refresh_lists()
+
+    def _clear_history(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Очистить историю",
+            "Удалить всю историю переводов? Избранные переводы сохранятся.",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.store.clear_history(keep_favorites=True)
+            self._refresh_lists()
+            self.status_lbl.setText("История очищена (избранное сохранено)")
+
+    def _refresh_lists(self) -> None:
+        query = self.search_edit.text()
+        self._populate_list(
+            self.history_list,
+            self.store.list_entries(favorites_only=False, search=query),
+        )
+        self._populate_list(
+            self.favorites_list,
+            self.store.list_entries(favorites_only=True, search=query),
+        )
+
+    def _populate_list(
+        self,
+        list_widget: QListWidget,
+        entries: list[HistoryEntry],
+    ) -> None:
+        list_widget.clear()
+        for entry in entries:
+            item = QListWidgetItem(list_widget)
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            widget = _HistoryItemWidget(
+                entry=entry,
+                on_toggle_fav=self._toggle_entry_favorite,
+                on_delete=self._delete_entry,
+            )
+            item.setSizeHint(widget.sizeHint())
+            list_widget.addItem(item)
+            list_widget.setItemWidget(item, widget)
+
+    def _on_list_item_clicked(self, item: QListWidgetItem) -> None:
+        entry: HistoryEntry | None = item.data(Qt.ItemDataRole.UserRole)
+        if entry is None:
+            return
+
+        src_idx = self.source_combo.findData(entry.source_lang)
+        if src_idx >= 0:
+            self.source_combo.setCurrentIndex(src_idx)
+        tgt_idx = self.target_combo.findData(entry.target_lang)
+        if tgt_idx >= 0:
+            self.target_combo.setCurrentIndex(tgt_idx)
+
+        self._suppress_auto_translate = True
+        self.source_edit.setPlainText(entry.source_text)
+        self._suppress_auto_translate = False
+
+        self.target_edit.setPlainText(entry.translated_text)
+        self.engine_lbl.setText(f"Из истории ({entry.engine})")
+        self._current_entry = entry
+        self._update_favorite_button()
+        self.status_lbl.setText("Загружено из истории")
+
+    def _setup_tray(self, app_icon: QIcon) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        tray = QSystemTrayIcon(app_icon, self)
+        tray.setToolTip("WinTranslator")
+
+        menu = QMenu(self)
+        open_action = menu.addAction("Открыть WinTranslator")
+        open_action.triggered.connect(self._restore_from_tray)
+        update_action = menu.addAction("Проверить обновления...")
+        update_action.triggered.connect(lambda: self.check_updates(manual=True))
+        settings_action = menu.addAction("Настройки...")
+        settings_action.triggered.connect(self._open_settings)
+        menu.addSeparator()
+        quit_action = menu.addAction("Выход")
+        quit_action.triggered.connect(self._quit_application)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        self._tray_icon = tray
+        self._update_tray_visibility()
+
+    def _update_tray_visibility(self) -> None:
+        if self._tray_icon is None:
+            return
+        if self._settings.keep_in_tray:
+            self._tray_icon.show()
+        else:
+            self._tray_icon.hide()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(
+            self._settings,
+            on_check_updates=lambda url: self.check_updates(manual=True, feed_url=url),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        new_settings = dialog.get_settings()
+        startup_changed = new_settings.run_on_startup != self._settings.run_on_startup
+        tray_flag_changed = (
+            new_settings.run_on_startup
+            and new_settings.keep_in_tray != self._settings.keep_in_tray
+        )
+        if startup_changed or tray_flag_changed:
+            try:
+                self.startup_manager.set_enabled(
+                    new_settings.run_on_startup,
+                    minimized=new_settings.keep_in_tray,
+                )
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    "Автозапуск Windows",
+                    f"Не удалось изменить параметр автозапуска:\n{exc}",
+                )
+                new_settings.run_on_startup = self._settings.run_on_startup
+
+        self._settings = new_settings
+        self.settings_store.save(self._settings)
+        self._update_tray_visibility()
+        self._configure_auto_update_timer(trigger_startup_check=False)
+        self.status_lbl.setText("Настройки сохранены")
+
+    def _quit_application(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def _configure_auto_update_timer(self, trigger_startup_check: bool = False) -> None:
+        """Start or stop periodic background update checks according to settings."""
+        url = resolve_update_url(self._settings.update_url)
+        if self._settings.auto_check_updates and url:
+            if not self._update_timer.isActive():
+                self._update_timer.start()
+            if trigger_startup_check:
+                QTimer.singleShot(2500, lambda: self.check_updates(manual=False))
+        else:
+            self._update_timer.stop()
+
+    def check_updates(self, manual: bool = False, feed_url: str | None = None) -> None:
+        """Start a background check for application updates."""
+        if self._update_in_progress:
+            if manual:
+                self.status_lbl.setText("Обновление уже выполняется...")
+            return
+
+        configured = feed_url if feed_url is not None else self._settings.update_url
+        url = resolve_update_url(configured)
+        if not url:
+            if manual:
+                QMessageBox.information(
+                    self,
+                    "Обновления",
+                    "Укажите источник обновлений (например, owner/repo на GitHub) в настройках.",
+                )
+            return
+
+        self._update_in_progress = True
+        if manual:
+            self.status_lbl.setText("Проверка обновлений...")
+
+        worker = _UpdateCheckWorker(feed_url=url, manual=manual)
+        worker.signals.checked.connect(self._on_update_checked)
+        worker.signals.check_failed.connect(self._on_update_check_failed)
+        self.thread_pool.start(worker)
+
+    def _on_update_checked(self, manual: bool, info: UpdateInfo | None) -> None:
+        if info is None:
+            self._update_in_progress = False
+            if manual:
+                self.status_lbl.setText("Установлена актуальная версия")
+                QMessageBox.information(
+                    self,
+                    "Обновления",
+                    f"У вас установлена актуальная версия WinTranslator ({__version__}).",
+                )
+            return
+
+        if not manual and self._settings.auto_install_updates:
+            self.status_lbl.setText(f"Фоновое обновление до {info.version}...")
+            self._start_update_download(info, manual=False)
+            return
+
+        self.status_lbl.setText(f"Доступна новая версия {info.version}")
+        notes = f"\n\nЧто нового:\n{info.release_notes[:400]}" if info.release_notes else ""
+        answer = QMessageBox.question(
+            self,
+            "Доступно обновление",
+            f"Доступна новая версия WinTranslator {info.version} (текущая {__version__})."
+            f"{notes}\n\nСкачать и установить обновление сейчас?",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start_update_download(info, manual=manual)
+        else:
+            self._update_in_progress = False
+
+    def _on_update_check_failed(self, manual: bool, error_message: str) -> None:
+        self._update_in_progress = False
+        if manual:
+            self.status_lbl.setText("Ошибка проверки обновлений")
+            QMessageBox.warning(self, "Ошибка обновления", error_message)
+
+    def _start_update_download(self, info: UpdateInfo, manual: bool = True) -> None:
+        if manual:
+            self._progress_dialog = QProgressDialog(
+                f"Загрузка WinTranslator {info.version}...",
+                "",
+                0,
+                100,
+                self,
+            )
+            self._progress_dialog.setWindowTitle("Обновление WinTranslator")
+            self._progress_dialog.setCancelButton(None)
+            self._progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            self._progress_dialog.setValue(0)
+            self._progress_dialog.show()
+
+        worker = _UpdateDownloadWorker(info, manual=manual)
+        worker.signals.download_progress.connect(self._on_update_download_progress)
+        worker.signals.downloaded.connect(self._on_update_downloaded)
+        worker.signals.download_failed.connect(self._on_update_download_failed)
+        self.thread_pool.start(worker)
+
+    def _on_update_download_progress(self, downloaded: int, total: int) -> None:
+        if self._progress_dialog is None:
+            return
+        if total > 0:
+            self._progress_dialog.setMaximum(100)
+            self._progress_dialog.setValue(int(downloaded * 100 / total))
+        else:
+            self._progress_dialog.setMaximum(0)
+
+    def _on_update_downloaded(self, manual: bool, installer_path: object) -> None:
+        if self._progress_dialog is not None:
+            self._progress_dialog.close()
+            self._progress_dialog = None
+        try:
+            launch_installer(installer_path, silent=True)  # type: ignore[arg-type]
+            self._quit_application()
+        except Exception as exc:
+            self._update_in_progress = False
+            if manual:
+                QMessageBox.warning(
+                    self,
+                    "Ошибка установки",
+                    f"Не удалось запустить установщик:\n{exc}",
+                )
+
+    def _on_update_download_failed(self, manual: bool, error_message: str) -> None:
+        self._update_in_progress = False
+        if self._progress_dialog is not None:
+            self._progress_dialog.close()
+            self._progress_dialog = None
+        if manual:
+            QMessageBox.warning(self, "Ошибка загрузки", error_message)
+
+    def should_start_minimized(self) -> bool:
+        """Return True when launched at startup with keep-in-tray enabled."""
+        return self._settings.keep_in_tray
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._settings.keep_in_tray and not self._force_quit:
+            event.ignore()
+            self.hide()
+            if (
+                self._tray_icon is not None
+                and self._tray_icon.isVisible()
+                and not self._tray_notified
+            ):
+                self._tray_notified = True
+                self._tray_icon.showMessage(
+                    "WinTranslator",
+                    "Приложение свёрнуто в трей и продолжает работать.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2500,
+                )
+            return
+
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+        super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
