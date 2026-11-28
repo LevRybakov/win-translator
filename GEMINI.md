@@ -8,7 +8,7 @@
 - **Хранение данных:** SQLite (`%LOCALAPPDATA%\WinTranslator\history.db`)
 - **Тесты:** `pytest>=8.0.0`
 - **Сборка:** `pyinstaller>=6.0.0`, Inno Setup 6 (`ISCC.exe`) для инсталлятора
-- **Версия пакета:** `1.0.0` (`src/win_translator/__init__.py`)
+- **Версия пакета:** `1.1.0` (`src/win_translator/__init__.py`)
 
 ## Структура проекта
 - `src/win_translator/app.py` — точка входа приложения (`python -m win_translator.app`)
@@ -43,3 +43,4 @@
 1. **Не сканировать `.venv/`, `build/`, `dist/`:** в `.venv` ~9 500 файлов (695 МБ); всегда ограничивать поиск папками `src` и `tests` (настроено в `.geminiignore`).
 2. **Не запускать `build_exe.ps1` в офлайн-песочнице:** скрипт каждый раз вызывает `pip install --upgrade pip` и `pip install -r requirements.txt`, что зависает на сетевых таймаутах без интернета. Для запуска тестов и кода используйте уже установленный `.\.venv\Scripts\python.exe`.
 3. **GUI (`PySide6`):** запуск `win_translator.app` или `WinTranslator.exe` открывает оконный event loop и не завершается сам — при необходимости запускайте только в фоне/демоне и не ждите завершения синхронно.
+4. **Правило релиза после каждого обновления:** после каждого значимого обновления/пуска в `main` обязательно поднимать версию в `src/win_translator/__init__.py` (`__version__`) и `installer/WinTranslator.iss` (`MyAppVersion`), коммитить, пушить `main`, а затем создавать и пушить соответствующий тег `v<версия>` (например, `v1.1.0`), чтобы GitHub Actions собрал и опубликовал `WinTranslatorSetup.exe` для автообновления.
