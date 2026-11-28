@@ -29,5 +29,5 @@ if ($InitContent -match '__version__\s*=\s*"([^"]+)"') {
 }
 
 & $Iscc "/DMyAppVersion=$AppVersion" "$ProjectRoot\installer\WinTranslator.iss"
-Remove-Item -Force "$ProjectRoot\dist\WinTranslator.exe" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "$ProjectRoot\dist\WinTranslator" -ErrorAction SilentlyContinue
 Write-Host "Installer build complete: $ProjectRoot\dist\WinTranslatorSetup.exe"

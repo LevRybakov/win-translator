@@ -14,7 +14,7 @@ if (-not (Test-Path ".venv")) {
 
 .\.venv\Scripts\pyinstaller.exe `
     --noconfirm `
-    --onefile `
+    --onedir `
     --windowed `
     --name "WinTranslator" `
     --icon "assets\WinTranslator.ico" `
