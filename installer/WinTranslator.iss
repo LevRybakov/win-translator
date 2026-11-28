@@ -1,6 +1,6 @@
 #define MyAppName "WinTranslator"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.1"
+  #define MyAppVersion "1.1.2"
 #endif
 #define MyAppPublisher "WinTranslator"
 #define MyAppExeName "WinTranslator.exe"
@@ -49,8 +49,12 @@ function ClearEnvVar(lpName: string; lpValue: Integer): BOOL;
 
 function InitializeSetup(): Boolean;
 begin
-  // Prevent PyInstaller --onefile _MEIPASS2 from leaking into restarted app
-  ClearEnvVar('_MEIPASS2', 0);
+  // Prevent PyInstaller --onefile env vars from leaking into restarted app
   ClearEnvVar('_MEIPASS', 0);
+  ClearEnvVar('_MEIPASS2', 0);
+  ClearEnvVar('_PYI_APPLICATION_HOME_DIR', 0);
+  ClearEnvVar('_PYI_ARCHIVE_FILE', 0);
+  ClearEnvVar('_PYI_PARENT_PROCESS_LEVEL', 0);
+  ClearEnvVar('_PYI_SPLASH_IPC', 0);
   Result := True;
 end;

@@ -192,10 +192,11 @@ def download_update(
 
 
 def _clean_installer_env() -> dict[str, str]:
-    """Return environment without PyInstaller _MEIPASS variables for child installer."""
+    """Return environment without PyInstaller _PYI_*/_MEIPASS* variables."""
     env = os.environ.copy()
-    env.pop("_MEIPASS2", None)
-    env.pop("_MEIPASS", None)
+    for key in list(env):
+        if key.startswith("_PYI_") or key.startswith("_MEIPASS"):
+            env.pop(key, None)
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass and "PATH" in env:
         meipass_norm = os.path.normcase(os.path.abspath(str(meipass)))

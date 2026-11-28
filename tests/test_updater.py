@@ -141,6 +141,9 @@ def test_resolve_update_url_and_launch_installer(
 
     monkeypatch.setenv("_MEIPASS2", str(tmp_path / "_MEI12345"))
     monkeypatch.setenv("_MEIPASS", str(tmp_path / "_MEI12345"))
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", str(tmp_path / "_MEI12345"))
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", str(tmp_path / "WinTranslator.exe"))
+    monkeypatch.setenv("_PYI_PARENT_PROCESS_LEVEL", "1")
     monkeypatch.setattr(updater.sys, "_MEIPASS", str(tmp_path / "_MEI12345"), raising=False)
     monkeypatch.setenv("PATH", f"{tmp_path / '_MEI12345'};C:\\Windows\\System32")
 
@@ -164,4 +167,7 @@ def test_resolve_update_url_and_launch_installer(
     assert isinstance(env, dict)
     assert "_MEIPASS2" not in env
     assert "_MEIPASS" not in env
+    assert "_PYI_APPLICATION_HOME_DIR" not in env
+    assert "_PYI_ARCHIVE_FILE" not in env
+    assert "_PYI_PARENT_PROCESS_LEVEL" not in env
     assert "_MEI12345" not in env["PATH"]
