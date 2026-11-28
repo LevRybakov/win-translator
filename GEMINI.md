@@ -20,9 +20,8 @@
 - `src/win_translator/ui/` — интерфейс PySide6 (`main_window.py`, `settings_dialog.py`, `styles.py`, `icon.py`)
 - `tests/` — автотесты (`test_settings.py`, `test_storage.py`, `test_translator.py`, `test_ui.py`, `test_updater.py`)
 - `scripts/generate_icon.py` — генерация иконки `assets/WinTranslator.ico`
-- `build_exe.ps1`, `WinTranslator.spec` — сборка `dist/WinTranslator.exe`
-- `build_installer.ps1`, `installer/WinTranslator.iss` — сборка `dist/WinTranslatorSetup.exe`
-- `.github/workflows/release.yml` — CI/CD релиз по тегу `v*` на `windows-latest`
+- `build_installer.ps1`, `installer/WinTranslator.iss` — сборка установщика `dist/WinTranslatorSetup.exe` (использует `build_exe.ps1` и `WinTranslator.spec` как промежуточный шаг)
+- `.github/workflows/release.yml` — CI/CD релиз `WinTranslatorSetup.exe` по тегу `v*` на `windows-latest`
 
 ## Команды разработки и проверки
 - **Тесты (быстро, ~1.4 с):**
@@ -35,10 +34,9 @@
   $env:PYTHONPATH = "src"
   .\.venv\Scripts\python.exe -m win_translator.app
   ```
-- **Сборка `.exe` и инсталлятора:**
+- **Сборка установщика:**
   ```powershell
-  .\build_exe.ps1
-  .\build_installer.ps1
+  powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
   ```
 
 ## Важные особенности для агента (чтобы не зависать)

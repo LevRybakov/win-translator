@@ -3,9 +3,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ProjectRoot
 
-if (-not (Test-Path "dist\WinTranslator.exe")) {
-    & "$ProjectRoot\build_exe.ps1"
-}
+& "$ProjectRoot\build_exe.ps1"
 
 $IsccCandidates = @(
     "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
@@ -31,4 +29,5 @@ if ($InitContent -match '__version__\s*=\s*"([^"]+)"') {
 }
 
 & $Iscc "/DMyAppVersion=$AppVersion" "$ProjectRoot\installer\WinTranslator.iss"
+Remove-Item -Force "$ProjectRoot\dist\WinTranslator.exe" -ErrorAction SilentlyContinue
 Write-Host "Installer build complete: $ProjectRoot\dist\WinTranslatorSetup.exe"

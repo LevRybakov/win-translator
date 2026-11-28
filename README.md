@@ -24,8 +24,8 @@ $env:PYTHONPATH = "src"
 pytest
 ```
 
-## Сборка в `.exe`
+## Сборка установщика
 ```powershell
-.\build_exe.ps1
+powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
-Готовый файл появится в `dist\WinTranslator.exe`.
+Готовый установщик появится в `dist\WinTranslatorSetup.exe`.

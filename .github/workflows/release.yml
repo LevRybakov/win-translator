@@ -31,9 +31,6 @@ jobs:
           PYTHONPATH: src
         run: pytest -v
 
-      - name: Build WinTranslator.exe
-        run: powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
-
       - name: Install Inno Setup
         run: choco install innosetup -y
 
@@ -45,5 +42,4 @@ jobs:
         with:
           files: |
             dist/WinTranslatorSetup.exe
-            dist/WinTranslator.exe
           generate_release_notes: true
