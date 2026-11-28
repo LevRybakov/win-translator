@@ -4,7 +4,8 @@ import os
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QVBoxLayout
 
 from win_translator.languages import SUPPORTED_LANGUAGES
 from win_translator.settings import AppSettings, SettingsStore, StartupManager
@@ -48,10 +49,26 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     assert list(window.panes.keys()) == ["ru", "en", "tr"]
     assert all(not pane.edit.isReadOnly() for pane in window.panes.values())
+    assert isinstance(window._panes_layout, QVBoxLayout)
+    assert bool(window.windowFlags() & Qt.WindowType.FramelessWindowHint)
+    assert window._debounce_timer.interval() == 1000
+    assert not hasattr(window, "translate_btn")
+    assert not hasattr(window, "clear_all_btn")
+    assert not hasattr(window, "status_lbl")
 
-    # Type in English pane -> translates simultaneously to Russian and Turkish
+    # Whitespace-only input must not start auto-translate timer or run translation
+    window.panes["en"].edit.setPlainText("   ")
+    assert window._debounce_timer.isActive() is False
+    window.translate_now()
+    window.thread_pool.waitForDone(2000)
+    app.processEvents()
+    assert window.panes["ru"].edit.toPlainText() == ""
+    assert window.history_list.count() == 0
+
+    # Type in English pane -> arms 1s timer and translates simultaneously to Russian and Turkish
     window.panes["en"].edit.setPlainText("Hello")
     assert window._active_source_lang == "en"
+    assert window._debounce_timer.isActive() is True
     window.translate_now()
     window.thread_pool.waitForDone(2000)
     app.processEvents()
@@ -59,20 +76,24 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert window.panes["ru"].edit.toPlainText() == "[ru] Hello"
     assert window.panes["tr"].edit.toPlainText() == "[tr] Hello"
     assert window.history_list.count() == 2
-    assert window.panes["en"].fav_btn.isEnabled() is False
-    assert window.panes["ru"].fav_btn.isEnabled() is True
-    assert window.panes["tr"].fav_btn.isEnabled() is True
-
-    # Toggle favorite on Russian pane
-    window.panes["ru"].fav_btn.click()
-    assert window.favorites_list.count() == 1
 
     # Clear all panes
     window._clear_all()
     assert all(pane.edit.toPlainText() == "" for pane in window.panes.values())
 
-    # Dropdown menu and side panel behavior
+    # Custom window buttons (minimize, compact, close) and side panel behavior
     window.show()
+    assert window.minimize_btn.isVisible() is True
+    assert window.compact_btn.isVisible() is True
+    assert window.close_btn.isVisible() is True
+
+    normal_size = window.size()
+    window.compact_btn.click()
+    assert window._compact_mode is True
+    assert window.size() != normal_size
+    window.compact_btn.click()
+    assert window._compact_mode is False
+
     assert window.side_panel.isVisible() is False
     assert window.menu_btn.menu() is window.main_menu
     window.history_action.trigger()
@@ -114,8 +135,13 @@ def test_settings_dialog_and_keep_in_tray_close_behavior(
     dialog = SettingsDialog(settings_store.load())
     assert dialog.startup_checkbox.isChecked() is True
     assert dialog.tray_checkbox.isChecked() is True
+    assert dialog.hotkey_edit.keySequence().toString() == "Ctrl+Alt+Q"
     dialog.startup_checkbox.setChecked(False)
-    assert dialog.get_settings() == AppSettings(run_on_startup=False, keep_in_tray=True)
+    assert dialog.get_settings() == AppSettings(
+        run_on_startup=False,
+        keep_in_tray=True,
+        global_hotkey="Ctrl+Alt+Q",
+    )
     dialog.close()
 
     window = MainWindow(

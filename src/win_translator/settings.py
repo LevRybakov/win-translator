@@ -26,6 +26,7 @@ class AppSettings:
     auto_check_updates: bool = True
     auto_install_updates: bool = True
     update_url: str = ""
+    global_hotkey: str = "Ctrl+Alt+Q"
 
 
 def default_settings_path() -> Path:
@@ -59,6 +60,7 @@ class SettingsStore:
             auto_check_updates=bool(raw.get("auto_check_updates", True)),
             auto_install_updates=bool(raw.get("auto_install_updates", True)),
             update_url=str(raw.get("update_url", "")),
+            global_hotkey=str(raw.get("global_hotkey", "Ctrl+Alt+Q")) or "Ctrl+Alt+Q",
         )
 
     def save(self, settings: AppSettings) -> None:

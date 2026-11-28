@@ -1,29 +1,42 @@
 """Modern Windows 11-inspired Light and Dark QSS themes."""
 
 DARK_THEME = """
-QMainWindow, QDialog, QWidget#RootWidget {
+QMainWindow {
+    background: transparent;
+}
+
+QDialog, QWidget#RootWidget {
     background-color: #181a1f;
     color: #e6e8ec;
     font-family: "Segoe UI", "Inter", sans-serif;
     font-size: 13px;
 }
 
-QFrame#TopBar, QFrame#LangBar, QFrame#PaneCard, QFrame#SidePanel {
+QWidget#RootWidget {
+    border: 1px solid #2e333d;
+    border-radius: 12px;
+}
+
+QFrame#TopBar, QFrame#PaneCard, QFrame#SidePanel {
     background-color: #21242b;
     border: 1px solid #2e333d;
     border-radius: 10px;
 }
 
+QFrame#TopBar {
+    border-radius: 9px;
+}
+
 QLabel#AppTitle {
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 600;
     color: #f3f4f6;
 }
 
 QLabel#PaneTitle {
-    font-size: 14px;
+    font-size: 11px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: #9ca3af;
 }
 
 QLabel#SourceBadge {
@@ -183,13 +196,45 @@ QListWidget::item:selected {
 }
 
 QPushButton#MenuButton::menu-indicator {
-    subcontrol-origin: padding;
-    subcontrol-position: right center;
-    right: 8px;
+    width: 0px;
 }
 
-QPushButton#MenuButton {
-    padding-right: 24px;
+QPushButton#MenuButton, QPushButton#WindowButton, QPushButton#CloseButton {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 8px;
+    min-width: 28px;
+    min-height: 22px;
+    font-size: 13px;
+}
+
+QPushButton#MenuButton:hover, QPushButton#WindowButton:hover {
+    background-color: #2e333d;
+    border-color: #3a404d;
+}
+
+QPushButton#WindowButton:checked {
+    background-color: #253659;
+    color: #93c5fd;
+    border-color: #3b6fd8;
+}
+
+QPushButton#CloseButton:hover {
+    background-color: #e81123;
+    color: #ffffff;
+    border-color: #e81123;
+}
+
+QPushButton#CloseButton:pressed {
+    background-color: #b50d1c;
+    color: #ffffff;
+}
+
+QSizeGrip {
+    background: transparent;
+    width: 12px;
+    height: 12px;
 }
 
 QMenu {
@@ -218,29 +263,42 @@ QMenu::separator {
 """
 
 LIGHT_THEME = """
-QMainWindow, QDialog, QWidget#RootWidget {
+QMainWindow {
+    background: transparent;
+}
+
+QDialog, QWidget#RootWidget {
     background-color: #f3f5f8;
     color: #1f2937;
     font-family: "Segoe UI", "Inter", sans-serif;
     font-size: 13px;
 }
 
-QFrame#TopBar, QFrame#LangBar, QFrame#PaneCard, QFrame#SidePanel {
+QWidget#RootWidget {
+    border: 1px solid #d5dbe5;
+    border-radius: 12px;
+}
+
+QFrame#TopBar, QFrame#PaneCard, QFrame#SidePanel {
     background-color: #ffffff;
     border: 1px solid #e2e6ed;
     border-radius: 10px;
 }
 
+QFrame#TopBar {
+    border-radius: 9px;
+}
+
 QLabel#AppTitle {
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 600;
     color: #111827;
 }
 
 QLabel#PaneTitle {
-    font-size: 14px;
+    font-size: 11px;
     font-weight: 600;
-    color: #111827;
+    color: #6b7280;
 }
 
 QLabel#SourceBadge {
@@ -401,13 +459,45 @@ QListWidget::item:selected {
 }
 
 QPushButton#MenuButton::menu-indicator {
-    subcontrol-origin: padding;
-    subcontrol-position: right center;
-    right: 8px;
+    width: 0px;
 }
 
-QPushButton#MenuButton {
-    padding-right: 24px;
+QPushButton#MenuButton, QPushButton#WindowButton, QPushButton#CloseButton {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 8px;
+    min-width: 28px;
+    min-height: 22px;
+    font-size: 13px;
+}
+
+QPushButton#MenuButton:hover, QPushButton#WindowButton:hover {
+    background-color: #2e333d;
+    border-color: #3a404d;
+}
+
+QPushButton#WindowButton:checked {
+    background-color: #253659;
+    color: #93c5fd;
+    border-color: #3b6fd8;
+}
+
+QPushButton#CloseButton:hover {
+    background-color: #e81123;
+    color: #ffffff;
+    border-color: #e81123;
+}
+
+QPushButton#CloseButton:pressed {
+    background-color: #b50d1c;
+    color: #ffffff;
+}
+
+QSizeGrip {
+    background: transparent;
+    width: 12px;
+    height: 12px;
 }
 
 QMenu {

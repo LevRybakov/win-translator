@@ -16,7 +16,7 @@ def test_settings_store_defaults_and_roundtrip(tmp_path: Path) -> None:
     initial = store.load()
     assert initial == AppSettings(run_on_startup=False, keep_in_tray=False)
 
-    updated = AppSettings(run_on_startup=True, keep_in_tray=True)
+    updated = AppSettings(run_on_startup=True, keep_in_tray=True, global_hotkey="Ctrl+Alt+T")
     store.save(updated)
     assert store.load() == updated
 

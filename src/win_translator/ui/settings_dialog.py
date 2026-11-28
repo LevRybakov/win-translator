@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Callable
 
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
+    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from win_translator import __version__
+from win_translator.hotkey import DEFAULT_HOTKEY
 from win_translator.settings import AppSettings
 
 
@@ -72,6 +75,22 @@ class SettingsDialog(QDialog):
         tray_hint.setObjectName("MutedLabel")
         tray_hint.setWordWrap(True)
         card_layout.addWidget(tray_hint)
+
+        hotkey_row = QHBoxLayout()
+        hotkey_lbl = QLabel("Горячая клавиша вызова:")
+        hotkey_row.addWidget(hotkey_lbl)
+
+        self.hotkey_edit = QKeySequenceEdit(
+            QKeySequence(settings.global_hotkey or DEFAULT_HOTKEY)
+        )
+        hotkey_row.addWidget(self.hotkey_edit, 1)
+
+        reset_hotkey_btn = QPushButton("Сбросить")
+        reset_hotkey_btn.clicked.connect(
+            lambda: self.hotkey_edit.setKeySequence(QKeySequence(DEFAULT_HOTKEY))
+        )
+        hotkey_row.addWidget(reset_hotkey_btn)
+        card_layout.addLayout(hotkey_row)
 
         root.addWidget(card)
 
@@ -138,10 +157,12 @@ class SettingsDialog(QDialog):
 
     def get_settings(self) -> AppSettings:
         """Return updated AppSettings from the dialog controls."""
+        hotkey = self.hotkey_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText).strip()
         return AppSettings(
             run_on_startup=self.startup_checkbox.isChecked(),
             keep_in_tray=self.tray_checkbox.isChecked(),
             auto_check_updates=self.auto_update_checkbox.isChecked(),
             auto_install_updates=self.auto_install_checkbox.isChecked(),
             update_url=self.update_url_edit.text().strip(),
+            global_hotkey=hotkey or DEFAULT_HOTKEY,
         )
