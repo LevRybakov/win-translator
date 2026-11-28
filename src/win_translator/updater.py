@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -190,6 +191,22 @@ def download_update(
     return target_path
 
 
+def _clean_installer_env() -> dict[str, str]:
+    """Return environment without PyInstaller _MEIPASS variables for child installer."""
+    env = os.environ.copy()
+    env.pop("_MEIPASS2", None)
+    env.pop("_MEIPASS", None)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and "PATH" in env:
+        meipass_norm = os.path.normcase(os.path.abspath(str(meipass)))
+        env["PATH"] = os.pathsep.join(
+            entry
+            for entry in env["PATH"].split(os.pathsep)
+            if entry and os.path.normcase(os.path.abspath(entry)) != meipass_norm
+        )
+    return env
+
+
 def launch_installer(installer_path: Path, silent: bool = True) -> None:
     """Start the downloaded Inno Setup installer to update the application."""
     args = [str(installer_path)]
@@ -208,4 +225,9 @@ def launch_installer(installer_path: Path, silent: bool = True) -> None:
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
-    subprocess.Popen(args, close_fds=True, creationflags=creationflags)
+    subprocess.Popen(
+        args,
+        close_fds=True,
+        creationflags=creationflags,
+        env=_clean_installer_env(),
+    )

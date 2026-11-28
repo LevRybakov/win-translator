@@ -8,7 +8,7 @@
 - **Хранение данных:** SQLite (`%LOCALAPPDATA%\WinTranslator\history.db`)
 - **Тесты:** `pytest>=8.0.0`
 - **Сборка:** `pyinstaller>=6.0.0`, Inno Setup 6 (`ISCC.exe`) для инсталлятора
-- **Версия пакета:** `1.1.0` (`src/win_translator/__init__.py`)
+- **Версия пакета:** `1.1.1` (`src/win_translator/__init__.py`)
 
 ## Структура проекта
 - `src/win_translator/app.py` — точка входа приложения (`python -m win_translator.app`)

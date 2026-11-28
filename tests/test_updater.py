@@ -139,6 +139,11 @@ def test_resolve_update_url_and_launch_installer(
         popen_calls.append((args, kwargs))
         return MagicMock()
 
+    monkeypatch.setenv("_MEIPASS2", str(tmp_path / "_MEI12345"))
+    monkeypatch.setenv("_MEIPASS", str(tmp_path / "_MEI12345"))
+    monkeypatch.setattr(updater.sys, "_MEIPASS", str(tmp_path / "_MEI12345"), raising=False)
+    monkeypatch.setenv("PATH", f"{tmp_path / '_MEI12345'};C:\\Windows\\System32")
+
     monkeypatch.setattr(updater.subprocess, "Popen", _fake_popen)
     installer = tmp_path / "WinTranslatorSetup.exe"
     updater.launch_installer(installer, silent=True)
@@ -155,3 +160,8 @@ def test_resolve_update_url_and_launch_installer(
     ):
         assert flag in args
     assert kwargs["close_fds"] is True
+    env = kwargs["env"]
+    assert isinstance(env, dict)
+    assert "_MEIPASS2" not in env
+    assert "_MEIPASS" not in env
+    assert "_MEI12345" not in env["PATH"]

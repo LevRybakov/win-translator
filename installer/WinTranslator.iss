@@ -1,6 +1,6 @@
 #define MyAppName "WinTranslator"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.1.1"
 #endif
 #define MyAppPublisher "WinTranslator"
 #define MyAppExeName "WinTranslator.exe"
@@ -42,3 +42,15 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
+
+[Code]
+function ClearEnvVar(lpName: string; lpValue: Integer): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+function InitializeSetup(): Boolean;
+begin
+  // Prevent PyInstaller --onefile _MEIPASS2 from leaking into restarted app
+  ClearEnvVar('_MEIPASS2', 0);
+  ClearEnvVar('_MEIPASS', 0);
+  Result := True;
+end;
