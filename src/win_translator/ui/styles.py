@@ -20,6 +20,22 @@ QLabel#AppTitle {
     color: #f3f4f6;
 }
 
+QLabel#PaneTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: #f3f4f6;
+}
+
+QLabel#SourceBadge {
+    background-color: #253659;
+    color: #93c5fd;
+    border: 1px solid #3b6fd8;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
 QLabel#MutedLabel {
     color: #9ca3af;
     font-size: 12px;
@@ -219,6 +235,22 @@ QLabel#AppTitle {
     font-size: 16px;
     font-weight: 600;
     color: #111827;
+}
+
+QLabel#PaneTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: #111827;
+}
+
+QLabel#SourceBadge {
+    background-color: #dbeafe;
+    color: #1d4ed8;
+    border: 1px solid #93c5fd;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
 }
 
 QLabel#MutedLabel {

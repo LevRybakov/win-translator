@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -30,8 +30,8 @@ from PySide6.QtWidgets import (
 
 from win_translator import __version__
 from win_translator.languages import (
-    SOURCE_LANGUAGES,
-    TARGET_LANGUAGES,
+    SUPPORTED_LANGUAGES,
+    Language,
     get_language_name,
 )
 from win_translator.settings import AppSettings, SettingsStore, StartupManager
@@ -53,7 +53,7 @@ AUTO_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000
 
 class _WorkerSignals(QObject):
     finished = Signal(int, object)
-    failed = Signal(int, str)
+    failed = Signal(int, str, str)
 
 
 class _UpdateSignals(QObject):
@@ -132,7 +132,18 @@ class _TranslationWorker(QRunnable):
             )
             self.signals.finished.emit(self.request_id, result)
         except Exception as exc:
-            self.signals.failed.emit(self.request_id, str(exc))
+            self.signals.failed.emit(self.request_id, self.target_lang, str(exc))
+
+
+@dataclass
+class _LanguagePaneWidgets:
+    lang: Language
+    card: QFrame
+    edit: QPlainTextEdit
+    badge: QLabel
+    char_lbl: QLabel
+    engine_lbl: QLabel
+    fav_btn: QPushButton
 
 
 class _HistoryItemWidget(QWidget):
@@ -212,13 +223,17 @@ class MainWindow(QMainWindow):
 
         self._dark_mode = True
         self._request_id = 0
-        self._current_entry: HistoryEntry | None = None
+        self._active_source_lang: str = SUPPORTED_LANGUAGES[0].code
+        self._pending_targets: set[str] = set()
+        self._current_entries: dict[str, HistoryEntry] = {}
         self._suppress_auto_translate = False
         self._force_quit = False
         self._tray_notified = False
         self._tray_icon: QSystemTrayIcon | None = None
         self._update_in_progress = False
         self._progress_dialog: QProgressDialog | None = None
+
+        self.panes: dict[str, _LanguagePaneWidgets] = {}
 
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
@@ -232,12 +247,13 @@ class MainWindow(QMainWindow):
         app_icon = create_app_icon()
         self.setWindowIcon(app_icon)
         self.setWindowTitle("WinTranslator")
-        self.resize(1080, 680)
-        self.setMinimumSize(820, 540)
+        self.resize(1180, 680)
+        self.setMinimumSize(900, 540)
 
         self._build_ui()
         self._setup_tray(app_icon)
         self._apply_theme()
+        self._update_source_indicators()
         self._refresh_lists()
 
         self._configure_auto_update_timer(trigger_startup_check=True)
@@ -262,7 +278,7 @@ class MainWindow(QMainWindow):
         title.setObjectName("AppTitle")
         top_layout.addWidget(title)
 
-        subtitle = QLabel("Быстрый переводчик для Windows")
+        subtitle = QLabel("Одновременный перевод: Русский • Английский • Турецкий")
         subtitle.setObjectName("MutedLabel")
         top_layout.addWidget(subtitle)
         top_layout.addStretch(1)
@@ -316,36 +332,21 @@ class MainWindow(QMainWindow):
         workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.setSpacing(10)
 
-        # Language bar
+        # Action bar
         lang_bar = QFrame()
         lang_bar.setObjectName("LangBar")
         lang_layout = QHBoxLayout(lang_bar)
         lang_layout.setContentsMargins(12, 8, 12, 8)
         lang_layout.setSpacing(10)
 
-        self.source_combo = QComboBox()
-        for lang in SOURCE_LANGUAGES:
-            self.source_combo.addItem(lang.name, lang.code)
-        self.source_combo.setCurrentIndex(0)  # auto
-        self.source_combo.currentIndexChanged.connect(self._on_language_changed)
-        lang_layout.addWidget(self.source_combo, 1)
+        self.active_source_lbl = QLabel()
+        self.active_source_lbl.setObjectName("MutedLabel")
+        lang_layout.addWidget(self.active_source_lbl)
+        lang_layout.addStretch(1)
 
-        self.swap_btn = QPushButton("⇄")
-        self.swap_btn.setObjectName("IconButton")
-        self.swap_btn.setToolTip("Поменять языки местами")
-        self.swap_btn.setEnabled(False)
-        self.swap_btn.clicked.connect(self._swap_languages)
-        lang_layout.addWidget(self.swap_btn)
-
-        self.target_combo = QComboBox()
-        for lang in TARGET_LANGUAGES:
-            self.target_combo.addItem(lang.name, lang.code)
-        # Default target: Russian
-        ru_index = self.target_combo.findData("ru")
-        if ru_index >= 0:
-            self.target_combo.setCurrentIndex(ru_index)
-        self.target_combo.currentIndexChanged.connect(self._on_language_changed)
-        lang_layout.addWidget(self.target_combo, 1)
+        self.clear_all_btn = QPushButton("Очистить все")
+        self.clear_all_btn.clicked.connect(self._clear_all)
+        lang_layout.addWidget(self.clear_all_btn)
 
         self.translate_btn = QPushButton("Перевести (Ctrl+Enter)")
         self.translate_btn.setObjectName("PrimaryButton")
@@ -354,70 +355,15 @@ class MainWindow(QMainWindow):
 
         workspace_layout.addWidget(lang_bar)
 
-        # Dual text panes
+        # Three simultaneous language panes (RU, EN, TR)
         panes_layout = QHBoxLayout()
         panes_layout.setSpacing(10)
 
-        # Source pane
-        source_card = QFrame()
-        source_card.setObjectName("PaneCard")
-        source_card_layout = QVBoxLayout(source_card)
-        source_card_layout.setContentsMargins(12, 10, 12, 10)
-        source_card_layout.setSpacing(8)
+        for lang in SUPPORTED_LANGUAGES:
+            pane = self._create_language_pane(lang)
+            self.panes[lang.code] = pane
+            panes_layout.addWidget(pane.card, 1)
 
-        source_header = QHBoxLayout()
-        source_header.addWidget(QLabel("Исходный текст"))
-        source_header.addStretch(1)
-        paste_btn = QPushButton("Вставить")
-        paste_btn.clicked.connect(self._paste_source)
-        source_header.addWidget(paste_btn)
-        clear_btn = QPushButton("Очистить")
-        clear_btn.clicked.connect(self._clear_text)
-        source_header.addWidget(clear_btn)
-        source_card_layout.addLayout(source_header)
-
-        self.source_edit = QPlainTextEdit()
-        self.source_edit.setPlaceholderText("Введите или вставьте текст для перевода...")
-        self.source_edit.textChanged.connect(self._on_source_text_changed)
-        source_card_layout.addWidget(self.source_edit, 1)
-
-        self.char_count_lbl = QLabel("0 символов")
-        self.char_count_lbl.setObjectName("MutedLabel")
-        source_card_layout.addWidget(self.char_count_lbl)
-
-        panes_layout.addWidget(source_card, 1)
-
-        # Target pane
-        target_card = QFrame()
-        target_card.setObjectName("PaneCard")
-        target_card_layout = QVBoxLayout(target_card)
-        target_card_layout.setContentsMargins(12, 10, 12, 10)
-        target_card_layout.setSpacing(8)
-
-        target_header = QHBoxLayout()
-        target_header.addWidget(QLabel("Перевод"))
-        target_header.addStretch(1)
-
-        self.fav_btn = QPushButton("☆ В избранное")
-        self.fav_btn.setEnabled(False)
-        self.fav_btn.clicked.connect(self._toggle_current_favorite)
-        target_header.addWidget(self.fav_btn)
-
-        copy_btn = QPushButton("Копировать")
-        copy_btn.clicked.connect(self._copy_translation)
-        target_header.addWidget(copy_btn)
-        target_card_layout.addLayout(target_header)
-
-        self.target_edit = QPlainTextEdit()
-        self.target_edit.setReadOnly(True)
-        self.target_edit.setPlaceholderText("Здесь появится перевод...")
-        target_card_layout.addWidget(self.target_edit, 1)
-
-        self.engine_lbl = QLabel("Готово к переводу")
-        self.engine_lbl.setObjectName("MutedLabel")
-        target_card_layout.addWidget(self.engine_lbl)
-
-        panes_layout.addWidget(target_card, 1)
         workspace_layout.addLayout(panes_layout, 1)
 
         splitter.addWidget(workspace)
@@ -464,7 +410,7 @@ class MainWindow(QMainWindow):
         side_layout.addWidget(clear_hist_btn)
 
         splitter.addWidget(self.side_panel)
-        splitter.setSizes([720, 320])
+        splitter.setSizes([860, 320])
 
         # Bottom status bar
         self.status_lbl = QLabel("Готово")
@@ -474,6 +420,80 @@ class MainWindow(QMainWindow):
         # Shortcuts
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.translate_now)
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.translate_now)
+
+    def _create_language_pane(self, lang: Language) -> _LanguagePaneWidgets:
+        card = QFrame()
+        card.setObjectName("PaneCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 10, 12, 10)
+        card_layout.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setSpacing(6)
+
+        title_lbl = QLabel(lang.name)
+        title_lbl.setObjectName("PaneTitle")
+        header.addWidget(title_lbl)
+
+        badge = QLabel("Источник")
+        badge.setObjectName("SourceBadge")
+        badge.setVisible(False)
+        header.addWidget(badge)
+        header.addStretch(1)
+
+        paste_btn = QPushButton("Вставить")
+        paste_btn.setToolTip(f"Вставить текст ({lang.name}) и перевести")
+        paste_btn.clicked.connect(lambda _=False, c=lang.code: self._paste_to_pane(c))
+        header.addWidget(paste_btn)
+
+        copy_btn = QPushButton("Копировать")
+        copy_btn.setToolTip(f"Копировать текст ({lang.name})")
+        copy_btn.clicked.connect(lambda _=False, c=lang.code: self._copy_from_pane(c))
+        header.addWidget(copy_btn)
+
+        clear_btn = QPushButton("✕")
+        clear_btn.setObjectName("IconButton")
+        clear_btn.setToolTip("Очистить все поля")
+        clear_btn.clicked.connect(self._clear_all)
+        header.addWidget(clear_btn)
+
+        card_layout.addLayout(header)
+
+        edit = QPlainTextEdit()
+        edit.setPlaceholderText(f"Введите текст ({lang.name.lower()})...")
+        edit.textChanged.connect(lambda c=lang.code: self._on_pane_text_changed(c))
+        card_layout.addWidget(edit, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+
+        char_lbl = QLabel("0 символов")
+        char_lbl.setObjectName("MutedLabel")
+        footer.addWidget(char_lbl)
+        footer.addStretch(1)
+
+        engine_lbl = QLabel("Готово")
+        engine_lbl.setObjectName("MutedLabel")
+        footer.addWidget(engine_lbl)
+
+        fav_btn = QPushButton("☆")
+        fav_btn.setObjectName("IconButton")
+        fav_btn.setToolTip("Добавить перевод в избранное")
+        fav_btn.setEnabled(False)
+        fav_btn.clicked.connect(lambda _=False, c=lang.code: self._toggle_pane_favorite(c))
+        footer.addWidget(fav_btn)
+
+        card_layout.addLayout(footer)
+
+        return _LanguagePaneWidgets(
+            lang=lang,
+            card=card,
+            edit=edit,
+            badge=badge,
+            char_lbl=char_lbl,
+            engine_lbl=engine_lbl,
+            fav_btn=fav_btn,
+        )
 
     def _apply_theme(self) -> None:
         if self._dark_mode:
@@ -508,163 +528,223 @@ class MainWindow(QMainWindow):
         self.history_action.setChecked(visible and current_tab == 0)
         self.favorites_action.setChecked(visible and current_tab == 1)
 
-    def _on_language_changed(self) -> None:
-        source_code = self.source_combo.currentData()
-        self.swap_btn.setEnabled(source_code != "auto")
-        if self.auto_translate_action.isChecked() and self.source_edit.toPlainText().strip():
-            self._debounce_timer.start()
+    def _update_source_indicators(self) -> None:
+        source_name = get_language_name(self._active_source_lang)
+        self.active_source_lbl.setText(
+            f"Источник: {source_name} — введите текст в любое поле для перевода на остальные два"
+        )
+        for code, pane in self.panes.items():
+            pane.badge.setVisible(code == self._active_source_lang)
 
-    def _swap_languages(self) -> None:
-        source_code = self.source_combo.currentData()
-        target_code = self.target_combo.currentData()
-        if source_code == "auto":
-            return
+    def _on_pane_text_changed(self, lang_code: str) -> None:
+        pane = self.panes[lang_code]
+        text = pane.edit.toPlainText()
+        pane.char_lbl.setText(f"{len(text)} символов")
 
-        new_src_idx = self.source_combo.findData(target_code)
-        new_tgt_idx = self.target_combo.findData(source_code)
-        if new_src_idx >= 0 and new_tgt_idx >= 0:
-            self.source_combo.setCurrentIndex(new_src_idx)
-            self.target_combo.setCurrentIndex(new_tgt_idx)
-
-            current_translation = self.target_edit.toPlainText().strip()
-            if current_translation:
-                self._suppress_auto_translate = True
-                self.source_edit.setPlainText(current_translation)
-                self._suppress_auto_translate = False
-                self.translate_now()
-
-    def _on_source_text_changed(self) -> None:
-        text = self.source_edit.toPlainText()
-        self.char_count_lbl.setText(f"{len(text)} символов")
         if self._suppress_auto_translate:
             return
+
+        self._active_source_lang = lang_code
+        self._update_source_indicators()
+
         if not text.strip():
             self._debounce_timer.stop()
-            self.target_edit.clear()
-            self._current_entry = None
-            self._update_favorite_button()
-            self.engine_lbl.setText("Готово к переводу")
+            self._request_id += 1
+            self._pending_targets.clear()
+            self._current_entries.clear()
+            self._suppress_auto_translate = True
+            try:
+                for code, other in self.panes.items():
+                    if code != lang_code:
+                        other.edit.clear()
+                    other.engine_lbl.setText("Готово")
+                    self._update_favorite_button(code)
+            finally:
+                self._suppress_auto_translate = False
+            self.status_lbl.setText("Готово")
             return
+
         if self.auto_translate_action.isChecked():
             self._debounce_timer.start()
 
-    def translate_now(self) -> None:
-        text = self.source_edit.toPlainText().strip()
+    def translate_now(self, target_langs: list[str] | None = None) -> None:
+        source_lang = self._active_source_lang
+        source_pane = self.panes.get(source_lang)
+        if source_pane is None:
+            return
+
+        text = source_pane.edit.toPlainText().strip()
         if not text:
             return
 
-        source_lang = str(self.source_combo.currentData())
-        target_lang = str(self.target_combo.currentData())
+        targets = (
+            target_langs
+            if target_langs is not None
+            else [code for code in self.panes if code != source_lang]
+        )
+        if not targets:
+            return
 
         self._request_id += 1
         req_id = self._request_id
-        self.status_lbl.setText("Выполняется перевод...")
-        self.engine_lbl.setText("Перевод...")
+        self._pending_targets = set(targets)
 
-        worker = _TranslationWorker(
-            request_id=req_id,
-            service=self.translator,
-            text=text,
-            source_lang=source_lang,
-            target_lang=target_lang,
-        )
-        worker.signals.finished.connect(self._on_translation_finished)
-        worker.signals.failed.connect(self._on_translation_failed)
-        self.thread_pool.start(worker)
+        source_pane.engine_lbl.setText("Исходный текст")
+        self._current_entries.pop(source_lang, None)
+        self._update_favorite_button(source_lang)
+
+        self.status_lbl.setText("Выполняется перевод...")
+
+        for target_lang in targets:
+            self.panes[target_lang].engine_lbl.setText("Перевод...")
+            worker = _TranslationWorker(
+                request_id=req_id,
+                service=self.translator,
+                text=text,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+            worker.signals.finished.connect(self._on_translation_finished)
+            worker.signals.failed.connect(self._on_translation_failed)
+            self.thread_pool.start(worker)
 
     def _on_translation_finished(self, request_id: int, result: TranslationResult) -> None:
         if request_id != self._request_id:
             return
 
-        self.target_edit.setPlainText(result.translated_text)
-        self.engine_lbl.setText(f"Движок: {result.engine}")
-        self.status_lbl.setText("Перевод выполнен")
+        pane = self.panes.get(result.target_lang)
+        if pane is None:
+            return
 
-        source_text = self.source_edit.toPlainText().strip()
+        self._suppress_auto_translate = True
+        try:
+            pane.edit.setPlainText(result.translated_text)
+        finally:
+            self._suppress_auto_translate = False
+
+        pane.engine_lbl.setText(f"Движок: {result.engine}")
+
+        source_pane = self.panes.get(self._active_source_lang)
+        source_text = source_pane.edit.toPlainText().strip() if source_pane else ""
         if source_text and result.translated_text and result.engine != "none":
-            self._current_entry = self.store.add_entry(
+            entry = self.store.add_entry(
                 source_text=source_text,
                 translated_text=result.translated_text,
                 source_lang=result.source_lang,
                 target_lang=result.target_lang,
                 engine=result.engine,
             )
-            self._refresh_lists()
+            self._current_entries[result.target_lang] = entry
         else:
-            self._current_entry = None
-        self._update_favorite_button()
+            self._current_entries.pop(result.target_lang, None)
 
-    def _on_translation_failed(self, request_id: int, error_message: str) -> None:
+        self._update_favorite_button(result.target_lang)
+        self._pending_targets.discard(result.target_lang)
+
+        if not self._pending_targets:
+            self.status_lbl.setText("Перевод выполнен")
+            self._refresh_lists()
+
+    def _on_translation_failed(
+        self,
+        request_id: int,
+        target_lang: str,
+        error_message: str,
+    ) -> None:
         if request_id != self._request_id:
             return
-        self.engine_lbl.setText("Ошибка перевода")
+        pane = self.panes.get(target_lang)
+        if pane is not None:
+            pane.engine_lbl.setText("Ошибка перевода")
+        self._pending_targets.discard(target_lang)
         self.status_lbl.setText(error_message)
 
-    def _paste_source(self) -> None:
+    def _paste_to_pane(self, lang_code: str) -> None:
         clipboard = QApplication.clipboard()
         text = clipboard.text()
         if text:
-            self.source_edit.setPlainText(text)
+            self._active_source_lang = lang_code
+            self._update_source_indicators()
+            self.panes[lang_code].edit.setPlainText(text)
+            if not self.auto_translate_action.isChecked():
+                self.translate_now()
 
-    def _clear_text(self) -> None:
+    def _clear_all(self) -> None:
         self._debounce_timer.stop()
-        self.source_edit.clear()
-        self.target_edit.clear()
-        self._current_entry = None
-        self._update_favorite_button()
-        self.engine_lbl.setText("Готово к переводу")
+        self._request_id += 1
+        self._pending_targets.clear()
+        self._current_entries.clear()
+
+        self._suppress_auto_translate = True
+        try:
+            for code, pane in self.panes.items():
+                pane.edit.clear()
+                pane.engine_lbl.setText("Готово")
+                self._update_favorite_button(code)
+        finally:
+            self._suppress_auto_translate = False
+
         self.status_lbl.setText("Очищено")
 
-    def _copy_translation(self) -> None:
-        text = self.target_edit.toPlainText()
+    def _copy_from_pane(self, lang_code: str) -> None:
+        pane = self.panes.get(lang_code)
+        if pane is None:
+            return
+        text = pane.edit.toPlainText()
         if not text:
             return
         QApplication.clipboard().setText(text)
-        self.status_lbl.setText("Перевод скопирован в буфер обмена")
+        self.status_lbl.setText(f"Скопировано ({pane.lang.name})")
 
-    def _update_favorite_button(self) -> None:
-        if self._current_entry is None:
-            self.fav_btn.setEnabled(False)
-            self.fav_btn.setText("☆ В избранное")
-            self.fav_btn.setObjectName("")
-        else:
-            self.fav_btn.setEnabled(True)
-            if self._current_entry.is_favorite:
-                self.fav_btn.setText("★ В избранном")
-                self.fav_btn.setObjectName("FavActiveButton")
-            else:
-                self.fav_btn.setText("☆ В избранное")
-                self.fav_btn.setObjectName("")
-        # Re-polish to apply objectName style change
-        self.fav_btn.style().unpolish(self.fav_btn)
-        self.fav_btn.style().polish(self.fav_btn)
-
-    def _toggle_current_favorite(self) -> None:
-        if self._current_entry is None:
+    def _update_favorite_button(self, lang_code: str) -> None:
+        pane = self.panes.get(lang_code)
+        if pane is None:
             return
-        self._toggle_entry_favorite(self._current_entry.id)
+        entry = self._current_entries.get(lang_code)
+        if entry is None:
+            pane.fav_btn.setEnabled(False)
+            pane.fav_btn.setText("☆")
+            pane.fav_btn.setObjectName("IconButton")
+        else:
+            pane.fav_btn.setEnabled(True)
+            if entry.is_favorite:
+                pane.fav_btn.setText("★")
+                pane.fav_btn.setObjectName("FavActiveButton")
+            else:
+                pane.fav_btn.setText("☆")
+                pane.fav_btn.setObjectName("IconButton")
+        pane.fav_btn.style().unpolish(pane.fav_btn)
+        pane.fav_btn.style().polish(pane.fav_btn)
+
+    def _toggle_pane_favorite(self, lang_code: str) -> None:
+        entry = self._current_entries.get(lang_code)
+        if entry is None:
+            return
+        self._toggle_entry_favorite(entry.id)
 
     def _toggle_entry_favorite(self, entry_id: int) -> None:
         new_state = self.store.toggle_favorite(entry_id)
-        if self._current_entry and self._current_entry.id == entry_id:
-            self._current_entry = HistoryEntry(
-                id=self._current_entry.id,
-                source_text=self._current_entry.source_text,
-                translated_text=self._current_entry.translated_text,
-                source_lang=self._current_entry.source_lang,
-                target_lang=self._current_entry.target_lang,
-                engine=self._current_entry.engine,
-                is_favorite=new_state,
-                created_at=self._current_entry.created_at,
-            )
-            self._update_favorite_button()
+        for code, entry in list(self._current_entries.items()):
+            if entry.id == entry_id:
+                self._current_entries[code] = HistoryEntry(
+                    id=entry.id,
+                    source_text=entry.source_text,
+                    translated_text=entry.translated_text,
+                    source_lang=entry.source_lang,
+                    target_lang=entry.target_lang,
+                    engine=entry.engine,
+                    is_favorite=new_state,
+                    created_at=entry.created_at,
+                )
+                self._update_favorite_button(code)
         self._refresh_lists()
 
     def _delete_entry(self, entry_id: int) -> None:
         self.store.delete_entry(entry_id)
-        if self._current_entry and self._current_entry.id == entry_id:
-            self._current_entry = None
-            self._update_favorite_button()
+        for code, entry in list(self._current_entries.items()):
+            if entry.id == entry_id:
+                del self._current_entries[code]
+                self._update_favorite_button(code)
         self._refresh_lists()
 
     def _clear_history(self) -> None:
@@ -712,21 +792,44 @@ class MainWindow(QMainWindow):
         if entry is None:
             return
 
-        src_idx = self.source_combo.findData(entry.source_lang)
-        if src_idx >= 0:
-            self.source_combo.setCurrentIndex(src_idx)
-        tgt_idx = self.target_combo.findData(entry.target_lang)
-        if tgt_idx >= 0:
-            self.target_combo.setCurrentIndex(tgt_idx)
+        source_code = (
+            entry.source_lang
+            if entry.source_lang in self.panes
+            else SUPPORTED_LANGUAGES[0].code
+        )
+        self._active_source_lang = source_code
+        self._update_source_indicators()
+
+        self._debounce_timer.stop()
+        self._current_entries.clear()
 
         self._suppress_auto_translate = True
-        self.source_edit.setPlainText(entry.source_text)
-        self._suppress_auto_translate = False
+        try:
+            for code, pane in self.panes.items():
+                pane.edit.clear()
+                pane.engine_lbl.setText("Готово")
+                self._update_favorite_button(code)
 
-        self.target_edit.setPlainText(entry.translated_text)
-        self.engine_lbl.setText(f"Из истории ({entry.engine})")
-        self._current_entry = entry
-        self._update_favorite_button()
+            self.panes[source_code].edit.setPlainText(entry.source_text)
+            self.panes[source_code].engine_lbl.setText("Исходный текст")
+
+            if entry.target_lang in self.panes and entry.target_lang != source_code:
+                tgt_pane = self.panes[entry.target_lang]
+                tgt_pane.edit.setPlainText(entry.translated_text)
+                tgt_pane.engine_lbl.setText(f"Из истории ({entry.engine})")
+                self._current_entries[entry.target_lang] = entry
+                self._update_favorite_button(entry.target_lang)
+        finally:
+            self._suppress_auto_translate = False
+
+        remaining = [
+            code
+            for code in self.panes
+            if code != source_code and code != entry.target_lang
+        ]
+        if remaining:
+            self.translate_now(target_langs=remaining)
+
         self.status_lbl.setText("Загружено из истории")
 
     def _setup_tray(self, app_icon: QIcon) -> None:

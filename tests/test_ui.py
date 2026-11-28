@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from win_translator.languages import SUPPORTED_LANGUAGES
 from win_translator.settings import AppSettings, SettingsStore, StartupManager
 from win_translator.storage import HistoryStore
 from win_translator.translator import TranslationResult, TranslationService
@@ -28,6 +29,10 @@ class _FakeTranslator(TranslationService):
         )
 
 
+def test_only_three_languages_supported() -> None:
+    assert [lang.code for lang in SUPPORTED_LANGUAGES] == ["ru", "en", "tr"]
+
+
 def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
@@ -41,20 +46,30 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         settings_store=settings_store,
     )
 
-    window.source_edit.setPlainText("Hello")
-    window._on_translation_finished(
-        window._request_id,
-        TranslationResult(
-            translated_text="Привет",
-            source_lang="en",
-            target_lang="ru",
-            engine="FakeEngine",
-        ),
-    )
+    assert list(window.panes.keys()) == ["ru", "en", "tr"]
+    assert all(not pane.edit.isReadOnly() for pane in window.panes.values())
 
-    assert window.target_edit.toPlainText() == "Привет"
-    assert window.history_list.count() == 1
-    assert window.fav_btn.isEnabled() is True
+    # Type in English pane -> translates simultaneously to Russian and Turkish
+    window.panes["en"].edit.setPlainText("Hello")
+    assert window._active_source_lang == "en"
+    window.translate_now()
+    window.thread_pool.waitForDone(2000)
+    app.processEvents()
+
+    assert window.panes["ru"].edit.toPlainText() == "[ru] Hello"
+    assert window.panes["tr"].edit.toPlainText() == "[tr] Hello"
+    assert window.history_list.count() == 2
+    assert window.panes["en"].fav_btn.isEnabled() is False
+    assert window.panes["ru"].fav_btn.isEnabled() is True
+    assert window.panes["tr"].fav_btn.isEnabled() is True
+
+    # Toggle favorite on Russian pane
+    window.panes["ru"].fav_btn.click()
+    assert window.favorites_list.count() == 1
+
+    # Clear all panes
+    window._clear_all()
+    assert all(pane.edit.toPlainText() == "" for pane in window.panes.values())
 
     # Dropdown menu and side panel behavior
     window.show()
