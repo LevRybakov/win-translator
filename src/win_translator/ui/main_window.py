@@ -994,6 +994,8 @@ class MainWindow(QMainWindow):
         self._hotkey_manager.unregister(int(self.winId()), self._hotkey_id)
         if self._tray_icon is not None:
             self._tray_icon.hide()
+            self._tray_icon.deleteLater()
+            self._tray_icon = None
         super().closeEvent(event)
         app = QApplication.instance()
         if app is not None:

@@ -16,6 +16,15 @@ from win_translator.ui.main_window import MainWindow
 from win_translator.ui.settings_dialog import SettingsDialog
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _cleanup_qt_app():
+    yield
+    app = QApplication.instance()
+    if app is not None:
+        app.closeAllWindows()
+        app.processEvents()
+
+
 class _FakeTranslator(TranslationService):
     def prewarm(self) -> None:
         return None
@@ -203,6 +212,8 @@ def test_settings_dialog_and_keep_in_tray_close_behavior(
         global_hotkey="Ctrl+Alt+Q",
     )
     dialog.close()
+    dialog.deleteLater()
+    app.processEvents()
 
     window = MainWindow(
         translator=_FakeTranslator(),
