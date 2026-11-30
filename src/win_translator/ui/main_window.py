@@ -215,6 +215,16 @@ class MainWindow(QMainWindow):
         self._update_timer.setInterval(AUTO_UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(lambda: self.check_updates(manual=False))
 
+        self._startup_update_timer = QTimer(self)
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.setInterval(2500)
+        self._startup_update_timer.timeout.connect(lambda: self.check_updates(manual=False))
+
+        self._prewarm_timer = QTimer(self)
+        self._prewarm_timer.setSingleShot(True)
+        self._prewarm_timer.setInterval(250)
+        self._prewarm_timer.timeout.connect(self._prewarm_translator)
+
         app_icon = create_app_icon()
         self.setWindowIcon(app_icon)
         self.setWindowTitle("WinTranslator")
@@ -231,7 +241,7 @@ class MainWindow(QMainWindow):
         self._register_global_hotkey(show_warning=False)
 
         self._configure_auto_update_timer(trigger_startup_check=True)
-        QTimer.singleShot(250, self._prewarm_translator)
+        self._prewarm_timer.start()
 
     def _prewarm_translator(self) -> None:
         self.thread_pool.start(_PrewarmWorker(self.translator))
@@ -315,8 +325,8 @@ class MainWindow(QMainWindow):
         self.input_card = self._create_input_pane()
         self._panes_layout.addWidget(self.input_card, 1)
 
-        for lang in get_target_languages(self._active_source_lang):
-            pane = self._create_output_pane(lang)
+        for idx, lang in enumerate(get_target_languages(self._active_source_lang)):
+            pane = self._create_output_pane(lang, idx)
             self.output_panes.append(pane)
             self._panes_layout.addWidget(pane.card, 1)
 
@@ -369,7 +379,7 @@ class MainWindow(QMainWindow):
 
         return card
 
-    def _create_output_pane(self, lang: Language) -> _OutputPaneWidgets:
+    def _create_output_pane(self, lang: Language, index: int) -> _OutputPaneWidgets:
         card = QFrame()
         card.setObjectName("PaneCard")
         card_layout = QVBoxLayout(card)
@@ -388,6 +398,7 @@ class MainWindow(QMainWindow):
         copy_btn = QPushButton("Копировать")
         copy_btn.setObjectName("PaneActionButton")
         copy_btn.setToolTip("Копировать перевод")
+        copy_btn.clicked.connect(lambda _checked=False, i=index: self._copy_output(i))
         header.addWidget(copy_btn)
 
         card_layout.addLayout(header)
@@ -397,17 +408,18 @@ class MainWindow(QMainWindow):
         edit.setPlaceholderText("Перевод появится здесь...")
         card_layout.addWidget(edit, 1)
 
-        pane = _OutputPaneWidgets(
+        return _OutputPaneWidgets(
             target_lang=lang.code,
             card=card,
             title_label=title_lbl,
             copy_btn=copy_btn,
             edit=edit,
         )
-        copy_btn.clicked.connect(lambda _checked=False, p=pane: self._copy_output(p))
-        return pane
 
-    def _copy_output(self, pane: _OutputPaneWidgets) -> None:
+    def _copy_output(self, index: int) -> None:
+        if not (0 <= index < len(self.output_panes)):
+            return
+        pane = self.output_panes[index]
         text = pane.edit.toPlainText().strip()
         if not text:
             return
@@ -415,7 +427,10 @@ class MainWindow(QMainWindow):
         if clipboard is not None:
             clipboard.setText(text)
             pane.copy_btn.setText("✓")
-            QTimer.singleShot(1000, lambda p=pane: p.copy_btn.setText("Копировать"))
+            QTimer.singleShot(
+                1000,
+                lambda i=index: self.output_panes[i].copy_btn.setText("Копировать"),
+            )
 
     def _get_output_pane(self, lang_code: str) -> _OutputPaneWidgets | None:
         for pane in self.output_panes:
@@ -567,16 +582,21 @@ class MainWindow(QMainWindow):
         self._pending_targets = set(targets)
         self._current_entries.clear()
 
-        probe_target: str | None = None
         if not self._source_confident:
             probe_target = "ru" if "ru" in targets else targets[0]
-
-        for target_lang in targets:
-            worker_source = "auto" if target_lang == probe_target else source_lang
             self._dispatch_translation(
                 req_id=req_id,
                 text=text,
-                source_lang=worker_source,
+                source_lang="auto",
+                target_lang=probe_target,
+            )
+            return
+
+        for target_lang in targets:
+            self._dispatch_translation(
+                req_id=req_id,
+                text=text,
+                source_lang=source_lang,
                 target_lang=target_lang,
             )
 
@@ -586,22 +606,22 @@ class MainWindow(QMainWindow):
 
         source_text = self.input_edit.toPlainText().strip()
         detected = result.detected_source_lang
-        if detected and not self._source_confident:
+        if not self._source_confident:
+            resolved_source = detected or self._active_source_lang
             self._source_confident = True
-            if detected != self._active_source_lang:
-                self._active_source_lang = detected
-                self._update_detected_badge(detected)
-                new_targets = get_target_languages(detected)
-                self._set_output_targets(new_targets)
-                self._pending_targets = {lang.code for lang in new_targets}
-                for lang in new_targets:
-                    if lang.code != result.target_lang and source_text:
-                        self._dispatch_translation(
-                            req_id=request_id,
-                            text=source_text,
-                            source_lang=detected,
-                            target_lang=lang.code,
-                        )
+            self._active_source_lang = resolved_source
+            self._update_detected_badge(resolved_source)
+            new_targets = get_target_languages(resolved_source)
+            self._set_output_targets(new_targets)
+            self._pending_targets = {lang.code for lang in new_targets}
+            for lang in new_targets:
+                if lang.code != result.target_lang and source_text:
+                    self._dispatch_translation(
+                        req_id=request_id,
+                        text=source_text,
+                        source_lang=resolved_source,
+                        target_lang=lang.code,
+                    )
 
         pane = self._get_output_pane(result.target_lang)
         if pane is None:
@@ -831,9 +851,10 @@ class MainWindow(QMainWindow):
             if not self._update_timer.isActive():
                 self._update_timer.start()
             if trigger_startup_check:
-                QTimer.singleShot(2500, lambda: self.check_updates(manual=False))
+                self._startup_update_timer.start()
         else:
             self._update_timer.stop()
+            self._startup_update_timer.stop()
 
     def check_updates(self, manual: bool = False, feed_url: str | None = None) -> None:
         """Start a background check for application updates."""
@@ -966,6 +987,10 @@ class MainWindow(QMainWindow):
                 )
             return
 
+        self._debounce_timer.stop()
+        self._update_timer.stop()
+        self._startup_update_timer.stop()
+        self._prewarm_timer.stop()
         self._hotkey_manager.unregister(int(self.winId()), self._hotkey_id)
         if self._tray_icon is not None:
             self._tray_icon.hide()

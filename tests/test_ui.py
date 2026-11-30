@@ -17,6 +17,9 @@ from win_translator.ui.settings_dialog import SettingsDialog
 
 
 class _FakeTranslator(TranslationService):
+    def prewarm(self) -> None:
+        return None
+
     def translate(
         self,
         text: str,
@@ -80,6 +83,8 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert [pane.target_lang for pane in window.output_panes] == ["ru", "tr"]
     assert window._debounce_timer.isActive() is True
     window.translate_now()
+    window.thread_pool.waitForDone(2000)
+    app.processEvents()
     window.thread_pool.waitForDone(2000)
     app.processEvents()
 
@@ -154,8 +159,13 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     dialog._on_item_clicked(dialog.history_list.item(0))
     assert window.input_edit.toPlainText() != ""
     dialog.close()
+    dialog.deleteLater()
+    app.processEvents()
 
     window.close()
+    window.thread_pool.waitForDone(2000)
+    window.deleteLater()
+    app.processEvents()
 
 
 class _FakeStartupManager(StartupManager):
@@ -205,11 +215,17 @@ def test_settings_dialog_and_keep_in_tray_close_behavior(
 
     # Closing with keep_in_tray=True hides the window instead of closing
     window.close()
+    window.thread_pool.waitForDone(2000)
+    window.deleteLater()
+    app.processEvents()
     assert window.isVisible() is False
 
     # Force quit actually closes
     window._quit_application()
     assert window._force_quit is True
+    window.thread_pool.waitForDone(2000)
+    window.deleteLater()
+    app.processEvents()
 
 
 def test_silent_auto_update_installs_without_prompts(
@@ -265,3 +281,6 @@ def test_silent_auto_update_installs_without_prompts(
     window._on_update_downloaded(manual=False, installer_path=fake_installer)
     assert launched == [(fake_installer, True)]
     assert window._force_quit is True
+    window.thread_pool.waitForDone(2000)
+    window.deleteLater()
+    app.processEvents()
