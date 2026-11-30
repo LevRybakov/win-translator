@@ -1,6 +1,6 @@
 # WinTranslator
 
-Десктопный переводчик для Windows на базе Python + PySide6 с бесплатным онлайн-переводом без API-ключей (`Google Translate` + резервный `MyMemory`), историей и избранным в локальной SQLite БД.
+Десктопный переводчик для Windows на базе Python + PySide6 с бесплатным онлайн-переводом без API-ключей (`Google Translate` + резервный `MyMemory`) и историей в локальной SQLite БД.
 
 ## Стек и зависимости
 - **Язык / GUI:** Python 3.12, `PySide6>=6.7.0`
@@ -8,16 +8,16 @@
 - **Хранение данных:** SQLite (`%LOCALAPPDATA%\WinTranslator\history.db`)
 - **Тесты:** `pytest>=8.0.0`
 - **Сборка:** `pyinstaller>=6.0.0`, Inno Setup 6 (`ISCC.exe`) для инсталлятора
-- **Версия пакета:** `1.1.3` (`src/win_translator/__init__.py`)
+- **Версия пакета:** `1.3.0` (`src/win_translator/__init__.py`)
 
 ## Структура проекта
 - `src/win_translator/app.py` — точка входа приложения (`python -m win_translator.app`)
 - `src/win_translator/translator.py` — логика перевода и провайдеры
 - `src/win_translator/languages.py` — поддерживаемые языки и автоопределение
-- `src/win_translator/storage.py` — работа с SQLite (история, избранное)
+- `src/win_translator/storage.py` — работа с SQLite (история переводов)
 - `src/win_translator/settings.py` — настройки приложения (`run_on_startup`, `keep_in_tray`, `auto_check_updates`, `auto_install_updates`, `update_url`)
 - `src/win_translator/updater.py` — модуль проверки, атомарного скачивания и тихого запуска обновлений (`/VERYSILENT`, `DEFAULT_UPDATE_URL` / `WIN_TRANSLATOR_UPDATE_URL`)
-- `src/win_translator/ui/` — интерфейс PySide6 (`main_window.py`, `settings_dialog.py`, `styles.py`, `icon.py`)
+- `src/win_translator/ui/` — интерфейс PySide6 (`main_window.py`, `history_dialog.py`, `settings_dialog.py`, `styles.py`, `icon.py`)
 - `tests/` — автотесты (`test_settings.py`, `test_storage.py`, `test_translator.py`, `test_ui.py`, `test_updater.py`)
 - `scripts/generate_icon.py` — генерация иконки `assets/WinTranslator.ico`
 - `build_installer.ps1`, `installer/WinTranslator.iss` — сборка установщика `dist/WinTranslatorSetup.exe` (использует `build_exe.ps1` и `WinTranslator.spec` как промежуточный шаг)

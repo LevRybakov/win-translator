@@ -17,7 +17,7 @@ QWidget#RootWidget {
     border-radius: 12px;
 }
 
-QFrame#TopBar, QFrame#PaneCard, QFrame#SidePanel {
+QFrame#TopBar, QFrame#PaneCard {
     background-color: #21242b;
     border: 1px solid #2e333d;
     border-radius: 10px;
@@ -148,10 +148,44 @@ QPushButton#IconButton {
     min-width: 28px;
 }
 
-QPushButton#FavActiveButton {
-    background-color: #3d331c;
-    color: #fbbf24;
-    border: 1px solid #785a1a;
+QPushButton#PaneActionButton {
+    background-color: transparent;
+    color: #6b7280;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+QPushButton#PaneActionButton:hover {
+    background-color: #e5e7eb;
+    color: #111827;
+    border-color: #d1d5db;
+}
+
+QPushButton#PaneActionButton:pressed {
+    background-color: #d1d5db;
+}
+
+QPushButton#PaneActionButton {
+    background-color: transparent;
+    color: #9ca3af;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+QPushButton#PaneActionButton:hover {
+    background-color: #2e333d;
+    color: #f3f4f6;
+    border-color: #3a404d;
+}
+
+QPushButton#PaneActionButton:pressed {
+    background-color: #252932;
 }
 
 QCheckBox {
@@ -279,7 +313,7 @@ QWidget#RootWidget {
     border-radius: 12px;
 }
 
-QFrame#TopBar, QFrame#PaneCard, QFrame#SidePanel {
+QFrame#TopBar, QFrame#PaneCard {
     background-color: #ffffff;
     border: 1px solid #e2e6ed;
     border-radius: 10px;
@@ -411,10 +445,44 @@ QPushButton#IconButton {
     min-width: 28px;
 }
 
-QPushButton#FavActiveButton {
-    background-color: #fef3c7;
-    color: #b45309;
-    border: 1px solid #f59e0b;
+QPushButton#PaneActionButton {
+    background-color: transparent;
+    color: #6b7280;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+QPushButton#PaneActionButton:hover {
+    background-color: #e5e7eb;
+    color: #111827;
+    border-color: #d1d5db;
+}
+
+QPushButton#PaneActionButton:pressed {
+    background-color: #d1d5db;
+}
+
+QPushButton#PaneActionButton {
+    background-color: transparent;
+    color: #9ca3af;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+QPushButton#PaneActionButton:hover {
+    background-color: #2e333d;
+    color: #f3f4f6;
+    border-color: #3a404d;
+}
+
+QPushButton#PaneActionButton:pressed {
+    background-color: #252932;
 }
 
 QCheckBox {

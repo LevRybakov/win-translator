@@ -1,4 +1,4 @@
-"""SQLite persistence for translation history and favorites."""
+"""SQLite persistence for translation history."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ class HistoryEntry:
     source_lang: str
     target_lang: str
     engine: str
-    is_favorite: bool
     created_at: str
 
 
@@ -29,7 +28,7 @@ def default_db_path() -> Path:
 
 
 class HistoryStore:
-    """Manages translation history and favorites in SQLite."""
+    """Manages translation history in SQLite."""
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or default_db_path()
@@ -39,10 +38,12 @@ class HistoryStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS translations (
@@ -52,7 +53,6 @@ class HistoryStore:
                     source_lang TEXT NOT NULL,
                     target_lang TEXT NOT NULL,
                     engine TEXT NOT NULL,
-                    is_favorite INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -61,6 +61,12 @@ class HistoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_translations_created_at
                 ON translations(created_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_translations_lookup
+                ON translations(source_text, translated_text, source_lang, target_lang)
                 """
             )
             conn.commit()
@@ -74,7 +80,6 @@ class HistoryStore:
             source_lang=str(row["source_lang"]),
             target_lang=str(row["target_lang"]),
             engine=str(row["engine"]),
-            is_favorite=bool(row["is_favorite"]),
             created_at=str(row["created_at"]),
         )
 
@@ -117,8 +122,8 @@ class HistoryStore:
                 """
                 INSERT INTO translations (
                     source_text, translated_text, source_lang, target_lang,
-                    engine, is_favorite, created_at
-                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                    engine, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (clean_source, clean_target, source_lang, target_lang, engine, now_iso),
             )
@@ -131,16 +136,12 @@ class HistoryStore:
 
     def list_entries(
         self,
-        favorites_only: bool = False,
         search: str = "",
         limit: int = 100,
     ) -> list[HistoryEntry]:
-        """Return history or favorite entries, optionally filtered by search text."""
+        """Return history entries, optionally filtered by search text."""
         clauses: list[str] = []
         params: list[object] = []
-
-        if favorites_only:
-            clauses.append("is_favorite = 1")
 
         clean_search = search.strip()
         if clean_search:
@@ -161,34 +162,14 @@ class HistoryStore:
             rows = conn.execute(sql, params).fetchall()
             return [self._row_to_entry(row) for row in rows]
 
-    def toggle_favorite(self, entry_id: int) -> bool:
-        """Toggle favorite status for an entry and return the new state."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT is_favorite FROM translations WHERE id = ?",
-                (entry_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"Entry {entry_id} not found")
-            new_state = 0 if row["is_favorite"] else 1
-            conn.execute(
-                "UPDATE translations SET is_favorite = ? WHERE id = ?",
-                (new_state, entry_id),
-            )
-            conn.commit()
-            return bool(new_state)
-
     def delete_entry(self, entry_id: int) -> None:
         """Delete a single entry by ID."""
         with self._connect() as conn:
             conn.execute("DELETE FROM translations WHERE id = ?", (entry_id,))
             conn.commit()
 
-    def clear_history(self, keep_favorites: bool = True) -> None:
-        """Clear translation history, optionally preserving favorites."""
+    def clear_history(self) -> None:
+        """Clear all translation history."""
         with self._connect() as conn:
-            if keep_favorites:
-                conn.execute("DELETE FROM translations WHERE is_favorite = 0")
-            else:
-                conn.execute("DELETE FROM translations")
+            conn.execute("DELETE FROM translations")
             conn.commit()

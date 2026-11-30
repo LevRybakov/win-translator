@@ -11,6 +11,7 @@ from win_translator.languages import SUPPORTED_LANGUAGES
 from win_translator.settings import AppSettings, SettingsStore, StartupManager
 from win_translator.storage import HistoryStore
 from win_translator.translator import TranslationResult, TranslationService
+from win_translator.ui.history_dialog import HistoryDialog
 from win_translator.ui.main_window import MainWindow
 from win_translator.ui.settings_dialog import SettingsDialog
 
@@ -22,11 +23,14 @@ class _FakeTranslator(TranslationService):
         source_lang: str = "auto",
         target_lang: str = "ru",
     ) -> TranslationResult:
+        detected = "tr" if text.strip().lower() == "kalem" and source_lang == "auto" else None
+        resolved_source = detected or source_lang
         return TranslationResult(
             translated_text=f"[{target_lang}] {text}",
-            source_lang=source_lang,
+            source_lang=resolved_source,
             target_lang=target_lang,
             engine="FakeEngine",
+            detected_source_lang=detected,
         )
 
 
@@ -47,39 +51,71 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         settings_store=settings_store,
     )
 
-    assert list(window.panes.keys()) == ["ru", "en", "tr"]
-    assert all(not pane.edit.isReadOnly() for pane in window.panes.values())
+    assert not hasattr(window, "panes")
+    assert not window.input_edit.isReadOnly()
+    assert len(window.output_panes) == 2
+    assert all(pane.edit.isReadOnly() for pane in window.output_panes)
+    assert [pane.target_lang for pane in window.output_panes] == ["en", "tr"]
+    assert window.detected_lang_badge.text() == "Автоопределение"
     assert isinstance(window._panes_layout, QVBoxLayout)
     assert bool(window.windowFlags() & Qt.WindowType.FramelessWindowHint)
-    assert window._debounce_timer.interval() == 1000
+    assert window._debounce_timer.interval() == 200
     assert not hasattr(window, "translate_btn")
     assert not hasattr(window, "clear_all_btn")
     assert not hasattr(window, "status_lbl")
 
     # Whitespace-only input must not start auto-translate timer or run translation
-    window.panes["en"].edit.setPlainText("   ")
+    window.input_edit.setPlainText("   ")
     assert window._debounce_timer.isActive() is False
     window.translate_now()
     window.thread_pool.waitForDone(2000)
     app.processEvents()
-    assert window.panes["ru"].edit.toPlainText() == ""
-    assert window.history_list.count() == 0
+    assert all(pane.edit.toPlainText() == "" for pane in window.output_panes)
+    assert len(store.list_entries()) == 0
 
-    # Type in English pane -> arms 1s timer and translates simultaneously to Russian and Turkish
-    window.panes["en"].edit.setPlainText("Hello")
+    # Type English text -> detects English, shows RU & TR panes below, translates to both
+    window.input_edit.setPlainText("Hello")
     assert window._active_source_lang == "en"
+    assert window.detected_lang_badge.text() == "Английский"
+    assert [pane.target_lang for pane in window.output_panes] == ["ru", "tr"]
     assert window._debounce_timer.isActive() is True
     window.translate_now()
     window.thread_pool.waitForDone(2000)
     app.processEvents()
 
-    assert window.panes["ru"].edit.toPlainText() == "[ru] Hello"
-    assert window.panes["tr"].edit.toPlainText() == "[tr] Hello"
-    assert window.history_list.count() == 2
+    assert window._get_output_pane("ru").edit.toPlainText() == "[ru] Hello"
+    assert window._get_output_pane("tr").edit.toPlainText() == "[tr] Hello"
+    assert len(store.list_entries()) == 2
+
+    # Type Russian text -> detects Russian, switches output panes to EN & TR
+    window.input_edit.setPlainText("Привет")
+    assert window._active_source_lang == "ru"
+    assert window.detected_lang_badge.text() == "Русский"
+    assert [pane.target_lang for pane in window.output_panes] == ["en", "tr"]
+    window.translate_now()
+    window.thread_pool.waitForDone(2000)
+    app.processEvents()
+    assert window._get_output_pane("en").edit.toPlainText() == "[en] Привет"
+    assert window._get_output_pane("tr").edit.toPlainText() == "[tr] Привет"
+
+    # Ambiguous Latin Turkish word ("kalem") -> refined by backend auto-detect to TR -> RU & EN
+    window.input_edit.setPlainText("kalem")
+    window.translate_now()
+    window.thread_pool.waitForDone(2000)
+    app.processEvents()
+    window.thread_pool.waitForDone(2000)
+    app.processEvents()
+    assert window._active_source_lang == "tr"
+    assert window.detected_lang_badge.text() == "Турецкий"
+    assert [pane.target_lang for pane in window.output_panes] == ["ru", "en"]
+    assert window._get_output_pane("ru").edit.toPlainText() == "[ru] kalem"
+    assert window._get_output_pane("en").edit.toPlainText() == "[en] kalem"
 
     # Clear all panes
     window._clear_all()
-    assert all(pane.edit.toPlainText() == "" for pane in window.panes.values())
+    assert window.input_edit.toPlainText() == ""
+    assert all(pane.edit.toPlainText() == "" for pane in window.output_panes)
+    assert window.detected_lang_badge.text() == "Автоопределение"
 
     # Custom window buttons (minimize, compact, close) and side panel behavior
     window.show()
@@ -94,16 +130,30 @@ def test_main_window_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     window.compact_btn.click()
     assert window._compact_mode is False
 
-    assert window.side_panel.isVisible() is False
     assert window.menu_btn.menu() is window.main_menu
-    window.history_action.trigger()
-    assert window.side_panel.isVisible() is True
-    assert window.tabs.currentIndex() == 0
-    window.favorites_action.trigger()
-    assert window.side_panel.isVisible() is True
-    assert window.tabs.currentIndex() == 1
-    window.side_close_btn.click()
-    assert window.side_panel.isVisible() is False
+    assert not hasattr(window, "side_panel")
+    assert not hasattr(window, "favorites_action")
+    assert not hasattr(window, "favorites_list")
+
+    dialog = HistoryDialog(
+        store=store,
+        on_select_entry=window._apply_history_entry,
+        parent=window,
+    )
+    assert dialog.isModal() is True
+    assert dialog.width() >= 520
+    assert dialog.height() >= 420
+    assert dialog.history_list.count() == 6
+
+    dialog.search_edit.setText("[ru] Hello")
+    assert dialog.history_list.count() == 1
+
+    dialog.search_edit.clear()
+    assert dialog.history_list.count() == 6
+
+    dialog._on_item_clicked(dialog.history_list.item(0))
+    assert window.input_edit.toPlainText() != ""
+    dialog.close()
 
     window.close()
 

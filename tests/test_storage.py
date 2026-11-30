@@ -16,7 +16,7 @@ def test_add_and_list_entries(tmp_path: Path) -> None:
     )
 
     assert entry.id > 0
-    assert entry.is_favorite is False
+    assert not hasattr(entry, "is_favorite")
 
     items = store.list_entries()
     assert len(items) == 1
@@ -24,21 +24,17 @@ def test_add_and_list_entries(tmp_path: Path) -> None:
     assert items[0].translated_text == "Привет мир"
 
 
-def test_toggle_favorite_and_clear_history_keeps_favorites(tmp_path: Path) -> None:
+def test_delete_entry_and_clear_history(tmp_path: Path) -> None:
     store = HistoryStore(db_path=tmp_path / "test.db")
     first = store.add_entry("One", "Один", "en", "ru", "Google Translate")
     second = store.add_entry("Two", "Два", "en", "ru", "Google Translate")
 
-    new_state = store.toggle_favorite(first.id)
-    assert new_state is True
-
-    favs = store.list_entries(favorites_only=True)
-    assert [e.id for e in favs] == [first.id]
-
-    store.clear_history(keep_favorites=True)
+    store.delete_entry(first.id)
     remaining = store.list_entries()
-    assert [e.id for e in remaining] == [first.id]
-    assert second.id not in [e.id for e in remaining]
+    assert [e.id for e in remaining] == [second.id]
+
+    store.clear_history()
+    assert store.list_entries() == []
 
 
 def test_search_filters_source_and_target(tmp_path: Path) -> None:

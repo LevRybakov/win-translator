@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
@@ -12,9 +13,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -22,9 +20,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QSizeGrip,
-    QSplitter,
     QSystemTrayIcon,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,13 +28,17 @@ from PySide6.QtWidgets import (
 from win_translator import __version__
 from win_translator.hotkey import GlobalHotkeyManager
 from win_translator.languages import (
+    AUTO_LANGUAGE,
     SUPPORTED_LANGUAGES,
     Language,
+    detect_language,
     get_language_name,
+    get_target_languages,
 )
 from win_translator.settings import AppSettings, SettingsStore, StartupManager
 from win_translator.storage import HistoryEntry, HistoryStore
 from win_translator.translator import TranslationResult, TranslationService
+from win_translator.ui.history_dialog import HistoryDialog
 from win_translator.ui.icon import create_app_icon
 from win_translator.ui.settings_dialog import SettingsDialog
 from win_translator.ui.styles import DARK_THEME, LIGHT_THEME
@@ -51,7 +51,7 @@ from win_translator.updater import (
 )
 
 AUTO_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000
-AUTO_TRANSLATE_DELAY_MS = 1000
+AUTO_TRANSLATE_DELAY_MS = 200
 COMPACT_WINDOW_SIZE = QSize(400, 300)
 NORMAL_WINDOW_SIZE = QSize(560, 520)
 
@@ -109,6 +109,17 @@ class _UpdateDownloadWorker(QRunnable):
             self.signals.download_failed.emit(self.manual, str(exc))
 
 
+class _PrewarmWorker(QRunnable):
+    """Warms up HTTP/TLS connection pool in the background."""
+
+    def __init__(self, service: TranslationService) -> None:
+        super().__init__()
+        self.service = service
+
+    def run(self) -> None:
+        self.service.prewarm()
+
+
 class _TranslationWorker(QRunnable):
     """Runs translation in a background thread pool."""
 
@@ -119,6 +130,7 @@ class _TranslationWorker(QRunnable):
         text: str,
         source_lang: str,
         target_lang: str,
+        is_stale: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self.request_id = request_id
@@ -126,82 +138,34 @@ class _TranslationWorker(QRunnable):
         self.text = text
         self.source_lang = source_lang
         self.target_lang = target_lang
+        self._is_stale = is_stale
         self.signals = _WorkerSignals()
 
     def run(self) -> None:
+        if self._is_stale is not None and self._is_stale():
+            return
         try:
             result = self.service.translate(
                 text=self.text,
                 source_lang=self.source_lang,
                 target_lang=self.target_lang,
             )
+            if self._is_stale is not None and self._is_stale():
+                return
             self.signals.finished.emit(self.request_id, result)
         except Exception as exc:
+            if self._is_stale is not None and self._is_stale():
+                return
             self.signals.failed.emit(self.request_id, self.target_lang, str(exc))
 
 
 @dataclass
-class _LanguagePaneWidgets:
-    lang: Language
+class _OutputPaneWidgets:
+    target_lang: str
     card: QFrame
+    title_label: QLabel
+    copy_btn: QPushButton
     edit: QPlainTextEdit
-
-
-class _HistoryItemWidget(QWidget):
-    """Compact card widget for a single history or favorite item."""
-
-    def __init__(
-        self,
-        entry: HistoryEntry,
-        on_toggle_fav,
-        on_delete,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.entry = entry
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 6)
-        root.setSpacing(4)
-
-        header = QHBoxLayout()
-        header.setSpacing(6)
-
-        lang_pair = QLabel(
-            f"{get_language_name(entry.source_lang)} → {get_language_name(entry.target_lang)}"
-        )
-        lang_pair.setObjectName("MutedLabel")
-        header.addWidget(lang_pair)
-        header.addStretch(1)
-
-        fav_btn = QPushButton("★" if entry.is_favorite else "☆")
-        fav_btn.setObjectName("IconButton")
-        fav_btn.setToolTip("Добавить в избранное / убрать из избранного")
-        fav_btn.clicked.connect(lambda: on_toggle_fav(entry.id))
-        header.addWidget(fav_btn)
-
-        del_btn = QPushButton("✕")
-        del_btn.setObjectName("IconButton")
-        del_btn.setToolTip("Удалить запись")
-        del_btn.clicked.connect(lambda: on_delete(entry.id))
-        header.addWidget(del_btn)
-
-        root.addLayout(header)
-
-        source_preview = entry.source_text.replace("\n", " ")
-        if len(source_preview) > 70:
-            source_preview = source_preview[:67] + "..."
-        source_lbl = QLabel(source_preview)
-        source_lbl.setWordWrap(True)
-        root.addWidget(source_lbl)
-
-        target_preview = entry.translated_text.replace("\n", " ")
-        if len(target_preview) > 70:
-            target_preview = target_preview[:67] + "..."
-        target_lbl = QLabel(target_preview)
-        target_lbl.setObjectName("MutedLabel")
-        target_lbl.setWordWrap(True)
-        root.addWidget(target_lbl)
 
 
 class MainWindow(QMainWindow):
@@ -228,6 +192,7 @@ class MainWindow(QMainWindow):
         self._drag_pos: QPoint | None = None
         self._request_id = 0
         self._active_source_lang: str = SUPPORTED_LANGUAGES[0].code
+        self._source_confident: bool = False
         self._pending_targets: set[str] = set()
         self._current_entries: dict[str, HistoryEntry] = {}
         self._suppress_auto_translate = False
@@ -239,7 +204,7 @@ class MainWindow(QMainWindow):
         self._hotkey_manager = GlobalHotkeyManager()
         self._hotkey_id = 1
 
-        self.panes: dict[str, _LanguagePaneWidgets] = {}
+        self.output_panes: list[_OutputPaneWidgets] = []
 
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
@@ -263,10 +228,13 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_tray(app_icon)
         self._apply_theme()
-        self._refresh_lists()
         self._register_global_hotkey(show_warning=False)
 
         self._configure_auto_update_timer(trigger_startup_check=True)
+        QTimer.singleShot(250, self._prewarm_translator)
+
+    def _prewarm_translator(self) -> None:
+        self.thread_pool.start(_PrewarmWorker(self.translator))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -294,17 +262,8 @@ class MainWindow(QMainWindow):
         self.menu_btn.setToolTip("Меню")
 
         self.main_menu = QMenu(self)
-        self.history_action = self.main_menu.addAction("🕘 История")
-        self.history_action.setCheckable(True)
-        self.history_action.triggered.connect(
-            lambda checked: self._toggle_side_panel_tab(0, checked)
-        )
-
-        self.favorites_action = self.main_menu.addAction("★ Избранное")
-        self.favorites_action.setCheckable(True)
-        self.favorites_action.triggered.connect(
-            lambda checked: self._toggle_side_panel_tab(1, checked)
-        )
+        self.history_action = self.main_menu.addAction("🕘 История...")
+        self.history_action.triggered.connect(self._open_history)
 
         self.main_menu.addSeparator()
 
@@ -347,67 +306,21 @@ class MainWindow(QMainWindow):
 
         self._main_layout.addWidget(self.top_bar)
 
-        # Body splitter: 3 stacked translation rows + optional history/favorites panel
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setHandleWidth(8)
-        self._main_layout.addWidget(splitter, 1)
-
-        # Left workspace: three stacked language panes (RU, EN, TR)
+        # Workspace: single input pane on top + two detected target output panes below
         workspace = QWidget()
         self._panes_layout = QVBoxLayout(workspace)
         self._panes_layout.setContentsMargins(0, 0, 0, 0)
         self._panes_layout.setSpacing(8)
 
-        for lang in SUPPORTED_LANGUAGES:
-            pane = self._create_language_pane(lang)
-            self.panes[lang.code] = pane
+        self.input_card = self._create_input_pane()
+        self._panes_layout.addWidget(self.input_card, 1)
+
+        for lang in get_target_languages(self._active_source_lang):
+            pane = self._create_output_pane(lang)
+            self.output_panes.append(pane)
             self._panes_layout.addWidget(pane.card, 1)
 
-        splitter.addWidget(workspace)
-
-        # Right side panel (History & Favorites) - hidden by default, opened via menu
-        self.side_panel = QFrame()
-        self.side_panel.setObjectName("SidePanel")
-        self.side_panel.setMinimumWidth(260)
-        self.side_panel.setVisible(False)
-        side_layout = QVBoxLayout(self.side_panel)
-        side_layout.setContentsMargins(10, 10, 10, 10)
-        side_layout.setSpacing(8)
-
-        side_header = QHBoxLayout()
-        side_header_lbl = QLabel("История и избранное")
-        side_header_lbl.setObjectName("MutedLabel")
-        side_header.addWidget(side_header_lbl)
-        side_header.addStretch(1)
-        self.side_close_btn = QPushButton("✕")
-        self.side_close_btn.setObjectName("IconButton")
-        self.side_close_btn.setToolTip("Скрыть панель")
-        self.side_close_btn.clicked.connect(self._close_side_panel)
-        side_header.addWidget(self.side_close_btn)
-        side_layout.addLayout(side_header)
-
-        self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Поиск по истории и избранному...")
-        self.search_edit.textChanged.connect(self._refresh_lists)
-        side_layout.addWidget(self.search_edit)
-
-        self.tabs = QTabWidget()
-        self.history_list = QListWidget()
-        self.history_list.itemClicked.connect(self._on_list_item_clicked)
-        self.favorites_list = QListWidget()
-        self.favorites_list.itemClicked.connect(self._on_list_item_clicked)
-
-        self.tabs.addTab(self.history_list, "История")
-        self.tabs.addTab(self.favorites_list, "Избранное")
-        self.tabs.currentChanged.connect(self._sync_menu_panel_state)
-        side_layout.addWidget(self.tabs, 1)
-
-        clear_hist_btn = QPushButton("Очистить историю")
-        clear_hist_btn.clicked.connect(self._clear_history)
-        side_layout.addWidget(clear_hist_btn)
-
-        splitter.addWidget(self.side_panel)
-        splitter.setSizes([540, 280])
+        self._main_layout.addWidget(workspace, 1)
 
         # Bottom-right resize grip for frameless window
         grip_row = QHBoxLayout()
@@ -421,27 +334,111 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.translate_now)
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.translate_now)
 
-    def _create_language_pane(self, lang: Language) -> _LanguagePaneWidgets:
+    def _create_input_pane(self) -> QFrame:
         card = QFrame()
         card.setObjectName("PaneCard")
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(10, 6, 10, 8)
-        card_layout.setSpacing(2)
+        card_layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        title_lbl = QLabel("Исходный текст")
+        title_lbl.setObjectName("PaneTitle")
+        header.addWidget(title_lbl)
+
+        self.detected_lang_badge = QLabel(AUTO_LANGUAGE.name)
+        self.detected_lang_badge.setObjectName("SourceBadge")
+        header.addWidget(self.detected_lang_badge)
+        header.addStretch(1)
+
+        self.clear_btn = QPushButton("✕")
+        self.clear_btn.setObjectName("PaneActionButton")
+        self.clear_btn.setToolTip("Очистить")
+        self.clear_btn.clicked.connect(self._clear_all)
+        header.addWidget(self.clear_btn)
+
+        card_layout.addLayout(header)
+
+        self.input_edit = QPlainTextEdit()
+        self.input_edit.setPlaceholderText("Введите или вставьте текст (RU / EN / TR)...")
+        self.input_edit.textChanged.connect(self._on_input_text_changed)
+        card_layout.addWidget(self.input_edit, 1)
+
+        return card
+
+    def _create_output_pane(self, lang: Language) -> _OutputPaneWidgets:
+        card = QFrame()
+        card.setObjectName("PaneCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(10, 6, 10, 8)
+        card_layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
 
         title_lbl = QLabel(lang.name)
         title_lbl.setObjectName("PaneTitle")
-        card_layout.addWidget(title_lbl)
+        header.addWidget(title_lbl)
+        header.addStretch(1)
+
+        copy_btn = QPushButton("Копировать")
+        copy_btn.setObjectName("PaneActionButton")
+        copy_btn.setToolTip("Копировать перевод")
+        header.addWidget(copy_btn)
+
+        card_layout.addLayout(header)
 
         edit = QPlainTextEdit()
-        edit.setPlaceholderText(f"Введите текст ({lang.name.lower()})...")
-        edit.textChanged.connect(lambda c=lang.code: self._on_pane_text_changed(c))
+        edit.setReadOnly(True)
+        edit.setPlaceholderText("Перевод появится здесь...")
         card_layout.addWidget(edit, 1)
 
-        return _LanguagePaneWidgets(
-            lang=lang,
+        pane = _OutputPaneWidgets(
+            target_lang=lang.code,
             card=card,
+            title_label=title_lbl,
+            copy_btn=copy_btn,
             edit=edit,
         )
+        copy_btn.clicked.connect(lambda _checked=False, p=pane: self._copy_output(p))
+        return pane
+
+    def _copy_output(self, pane: _OutputPaneWidgets) -> None:
+        text = pane.edit.toPlainText().strip()
+        if not text:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+            pane.copy_btn.setText("✓")
+            QTimer.singleShot(1000, lambda p=pane: p.copy_btn.setText("Копировать"))
+
+    def _get_output_pane(self, lang_code: str) -> _OutputPaneWidgets | None:
+        for pane in self.output_panes:
+            if pane.target_lang == lang_code:
+                return pane
+        return None
+
+    def _update_detected_badge(self, lang_code: str | None) -> None:
+        if lang_code is None:
+            self.detected_lang_badge.setText(AUTO_LANGUAGE.name)
+        else:
+            self.detected_lang_badge.setText(get_language_name(lang_code))
+
+    def _set_output_targets(self, languages: list[Language]) -> None:
+        self._suppress_auto_translate = True
+        try:
+            for pane, lang in zip(self.output_panes, languages):
+                if pane.target_lang != lang.code:
+                    pane.target_lang = lang.code
+                    pane.title_label.setText(lang.name)
+                    pane.edit.clear()
+        finally:
+            self._suppress_auto_translate = False
 
     def _apply_theme(self) -> None:
         if self._dark_mode:
@@ -455,33 +452,10 @@ class MainWindow(QMainWindow):
         self._dark_mode = not self._dark_mode
         self._apply_theme()
 
-    def _toggle_side_panel_tab(self, tab_index: int, checked: bool) -> None:
-        if checked:
-            self.tabs.setCurrentIndex(tab_index)
-            self.side_panel.setVisible(True)
-        elif self.side_panel.isVisible() and self.tabs.currentIndex() == tab_index:
-            self.side_panel.setVisible(False)
-        else:
-            self.tabs.setCurrentIndex(tab_index)
-            self.side_panel.setVisible(True)
-        self._sync_menu_panel_state()
-
-    def _close_side_panel(self) -> None:
-        self.side_panel.setVisible(False)
-        self._sync_menu_panel_state()
-
-    def _sync_menu_panel_state(self) -> None:
-        visible = self.side_panel.isVisible()
-        current_tab = self.tabs.currentIndex()
-        self.history_action.setChecked(visible and current_tab == 0)
-        self.favorites_action.setChecked(visible and current_tab == 1)
-
     def _toggle_compact_mode(self, checked: bool) -> None:
         self._compact_mode = checked
         if checked:
             self._normal_size = self.size()
-            if self.side_panel.isVisible():
-                self._close_side_panel()
             self._main_layout.setContentsMargins(8, 6, 8, 6)
             self._main_layout.setSpacing(6)
             self._panes_layout.setSpacing(6)
@@ -497,7 +471,7 @@ class MainWindow(QMainWindow):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
-            if not isinstance(child, (QPushButton, QPlainTextEdit, QLineEdit, QSizeGrip)):
+            if not isinstance(child, (QPushButton, QPlainTextEdit, QSizeGrip)):
                 self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
                 event.accept()
                 return
@@ -515,45 +489,75 @@ class MainWindow(QMainWindow):
             self._drag_pos = None
         super().mouseReleaseEvent(event)
 
-    def _on_pane_text_changed(self, lang_code: str) -> None:
+    def _on_input_text_changed(self) -> None:
         if self._suppress_auto_translate:
             return
 
-        pane = self.panes[lang_code]
-        text = pane.edit.toPlainText()
-        self._active_source_lang = lang_code
-
+        text = self.input_edit.toPlainText()
         if not text.strip():
             self._debounce_timer.stop()
             self._request_id += 1
             self._pending_targets.clear()
             self._current_entries.clear()
+            self._active_source_lang = SUPPORTED_LANGUAGES[0].code
+            self._source_confident = False
+            self._update_detected_badge(None)
+            self._set_output_targets(get_target_languages(self._active_source_lang))
             self._suppress_auto_translate = True
             try:
-                for code, other in self.panes.items():
-                    if code != lang_code:
-                        other.edit.clear()
+                for pane in self.output_panes:
+                    pane.edit.clear()
             finally:
                 self._suppress_auto_translate = False
             return
 
+        detected_code, is_confident = detect_language(text)
+        self._active_source_lang = detected_code
+        self._source_confident = is_confident
+        self._update_detected_badge(detected_code)
+        self._set_output_targets(get_target_languages(detected_code))
+
         if self.auto_translate_action.isChecked():
             self._debounce_timer.start()
 
-    def translate_now(self, target_langs: list[str] | None = None) -> None:
-        source_lang = self._active_source_lang
-        source_pane = self.panes.get(source_lang)
-        if source_pane is None:
+    def _dispatch_translation(
+        self,
+        req_id: int,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> None:
+        cached = self.translator.get_cached(
+            text=text,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+        if cached is not None:
+            self._on_translation_finished(req_id, cached)
             return
 
-        text = source_pane.edit.toPlainText().strip()
+        worker = _TranslationWorker(
+            request_id=req_id,
+            service=self.translator,
+            text=text,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            is_stale=lambda expected_id=req_id: expected_id != self._request_id,
+        )
+        worker.signals.finished.connect(self._on_translation_finished)
+        worker.signals.failed.connect(self._on_translation_failed)
+        self.thread_pool.start(worker)
+
+    def translate_now(self, target_langs: list[str] | None = None) -> None:
+        text = self.input_edit.toPlainText().strip()
         if not text:
             return
 
+        source_lang = self._active_source_lang
         targets = (
             target_langs
             if target_langs is not None
-            else [code for code in self.panes if code != source_lang]
+            else [pane.target_lang for pane in self.output_panes]
         )
         if not targets:
             return
@@ -561,26 +565,47 @@ class MainWindow(QMainWindow):
         self._request_id += 1
         req_id = self._request_id
         self._pending_targets = set(targets)
-        self._current_entries.pop(source_lang, None)
+        self._current_entries.clear()
+
+        probe_target: str | None = None
+        if not self._source_confident:
+            probe_target = "ru" if "ru" in targets else targets[0]
 
         for target_lang in targets:
-            worker = _TranslationWorker(
-                request_id=req_id,
-                service=self.translator,
+            worker_source = "auto" if target_lang == probe_target else source_lang
+            self._dispatch_translation(
+                req_id=req_id,
                 text=text,
-                source_lang=source_lang,
+                source_lang=worker_source,
                 target_lang=target_lang,
             )
-            worker.signals.finished.connect(self._on_translation_finished)
-            worker.signals.failed.connect(self._on_translation_failed)
-            self.thread_pool.start(worker)
 
     def _on_translation_finished(self, request_id: int, result: TranslationResult) -> None:
         if request_id != self._request_id:
             return
 
-        pane = self.panes.get(result.target_lang)
+        source_text = self.input_edit.toPlainText().strip()
+        detected = result.detected_source_lang
+        if detected and not self._source_confident:
+            self._source_confident = True
+            if detected != self._active_source_lang:
+                self._active_source_lang = detected
+                self._update_detected_badge(detected)
+                new_targets = get_target_languages(detected)
+                self._set_output_targets(new_targets)
+                self._pending_targets = {lang.code for lang in new_targets}
+                for lang in new_targets:
+                    if lang.code != result.target_lang and source_text:
+                        self._dispatch_translation(
+                            req_id=request_id,
+                            text=source_text,
+                            source_lang=detected,
+                            target_lang=lang.code,
+                        )
+
+        pane = self._get_output_pane(result.target_lang)
         if pane is None:
+            self._pending_targets.discard(result.target_lang)
             return
 
         self._suppress_auto_translate = True
@@ -589,8 +614,6 @@ class MainWindow(QMainWindow):
         finally:
             self._suppress_auto_translate = False
 
-        source_pane = self.panes.get(self._active_source_lang)
-        source_text = source_pane.edit.toPlainText().strip() if source_pane else ""
         if source_text and result.translated_text and result.engine != "none":
             entry = self.store.add_entry(
                 source_text=source_text,
@@ -604,9 +627,6 @@ class MainWindow(QMainWindow):
             self._current_entries.pop(result.target_lang, None)
 
         self._pending_targets.discard(result.target_lang)
-
-        if not self._pending_targets:
-            self._refresh_lists()
 
     def _on_translation_failed(
         self,
@@ -623,109 +643,61 @@ class MainWindow(QMainWindow):
         self._request_id += 1
         self._pending_targets.clear()
         self._current_entries.clear()
+        self._active_source_lang = SUPPORTED_LANGUAGES[0].code
+        self._source_confident = False
+        self._update_detected_badge(None)
+        self._set_output_targets(get_target_languages(self._active_source_lang))
 
         self._suppress_auto_translate = True
         try:
-            for pane in self.panes.values():
+            self.input_edit.clear()
+            for pane in self.output_panes:
                 pane.edit.clear()
         finally:
             self._suppress_auto_translate = False
 
-    def _toggle_entry_favorite(self, entry_id: int) -> None:
-        new_state = self.store.toggle_favorite(entry_id)
-        for code, entry in list(self._current_entries.items()):
-            if entry.id == entry_id:
-                self._current_entries[code] = HistoryEntry(
-                    id=entry.id,
-                    source_text=entry.source_text,
-                    translated_text=entry.translated_text,
-                    source_lang=entry.source_lang,
-                    target_lang=entry.target_lang,
-                    engine=entry.engine,
-                    is_favorite=new_state,
-                    created_at=entry.created_at,
-                )
-        self._refresh_lists()
-
-    def _delete_entry(self, entry_id: int) -> None:
-        self.store.delete_entry(entry_id)
-        for code, entry in list(self._current_entries.items()):
-            if entry.id == entry_id:
-                del self._current_entries[code]
-        self._refresh_lists()
-
-    def _clear_history(self) -> None:
-        answer = QMessageBox.question(
-            self,
-            "Очистить историю",
-            "Удалить всю историю переводов? Избранные переводы сохранятся.",
+    def _open_history(self) -> None:
+        dialog = HistoryDialog(
+            store=self.store,
+            on_select_entry=self._apply_history_entry,
+            parent=self,
         )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.store.clear_history(keep_favorites=True)
-            self._refresh_lists()
+        dialog.exec()
 
-    def _refresh_lists(self) -> None:
-        query = self.search_edit.text()
-        self._populate_list(
-            self.history_list,
-            self.store.list_entries(favorites_only=False, search=query),
-        )
-        self._populate_list(
-            self.favorites_list,
-            self.store.list_entries(favorites_only=True, search=query),
-        )
+    def _apply_history_entry(self, entry: HistoryEntry) -> None:
+        supported_codes = {lang.code for lang in SUPPORTED_LANGUAGES}
+        if entry.source_lang in supported_codes:
+            source_code = entry.source_lang
+            confident = True
+        else:
+            source_code, confident = detect_language(entry.source_text)
 
-    def _populate_list(
-        self,
-        list_widget: QListWidget,
-        entries: list[HistoryEntry],
-    ) -> None:
-        list_widget.clear()
-        for entry in entries:
-            item = QListWidgetItem(list_widget)
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            widget = _HistoryItemWidget(
-                entry=entry,
-                on_toggle_fav=self._toggle_entry_favorite,
-                on_delete=self._delete_entry,
-            )
-            item.setSizeHint(widget.sizeHint())
-            list_widget.addItem(item)
-            list_widget.setItemWidget(item, widget)
-
-    def _on_list_item_clicked(self, item: QListWidgetItem) -> None:
-        entry: HistoryEntry | None = item.data(Qt.ItemDataRole.UserRole)
-        if entry is None:
-            return
-
-        source_code = (
-            entry.source_lang
-            if entry.source_lang in self.panes
-            else SUPPORTED_LANGUAGES[0].code
-        )
         self._active_source_lang = source_code
-
+        self._source_confident = confident
         self._debounce_timer.stop()
         self._current_entries.clear()
 
+        self._update_detected_badge(source_code)
+        self._set_output_targets(get_target_languages(source_code))
+
         self._suppress_auto_translate = True
         try:
-            for pane in self.panes.values():
+            for pane in self.output_panes:
                 pane.edit.clear()
 
-            self.panes[source_code].edit.setPlainText(entry.source_text)
+            self.input_edit.setPlainText(entry.source_text)
 
-            if entry.target_lang in self.panes and entry.target_lang != source_code:
-                tgt_pane = self.panes[entry.target_lang]
+            tgt_pane = self._get_output_pane(entry.target_lang)
+            if tgt_pane is not None:
                 tgt_pane.edit.setPlainText(entry.translated_text)
                 self._current_entries[entry.target_lang] = entry
         finally:
             self._suppress_auto_translate = False
 
         remaining = [
-            code
-            for code in self.panes
-            if code != source_code and code != entry.target_lang
+            pane.target_lang
+            for pane in self.output_panes
+            if pane.target_lang != entry.target_lang
         ]
         if remaining:
             self.translate_now(target_langs=remaining)
@@ -775,9 +747,7 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
-        pane = self.panes.get(self._active_source_lang)
-        if pane is not None:
-            pane.edit.setFocus()
+        self.input_edit.setFocus()
 
     def _register_global_hotkey(self, show_warning: bool = False) -> bool:
         """Register the configured system-wide hotkey."""
